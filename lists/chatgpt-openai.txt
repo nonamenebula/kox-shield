@@ -14,3 +14,6 @@ claude.com
 anthropic-cdn.com
 gemini.google.com
 bard.google.com
+grok.com
+grokusercontent.com
+x.ai

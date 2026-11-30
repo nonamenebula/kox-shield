@@ -1,0 +1,53 @@
+# KOX Shield — PlayStation 5 / PSN
+# Домены: вход в сеть, магазин, аккаунт, загрузки.
+# Подсети: AS33353 Sony Interactive Entertainment, объявленные префиксы.
+# 100.64.0.0/10 не включаем: это CGNAT, до него трафик и так не перехватывается.
+
+# domains — сеть и аккаунт, через зарубежный адрес
+# Загрузки игр сюда не входят: dl.playstation.net, update.playstation.net
+# и psndl.net идут напрямую, с российского адреса.
+# На приставке в полном туннеле то же самое: только эти загрузки мимо туннеля,
+# остальной её трафик остаётся в туннеле.
+playstation.com
+playstation.net
+playstation.org
+playstationnetwork.com
+sonyentertainmentnetwork.com
+scea.com
+sie-rd.com
+gaikai.com
+gaikai.net
+ca.account.sony.com
+my.account.sony.com
+account.sony.com
+gameloft.com
+asphalt9.com
+asphalt-9.com
+asphalt9legends.com
+asphaltlegendsunite.com
+gmlft.co
+
+# cidrs
+104.142.128.0/18
+104.142.192.0/19
+104.142.244.0/22
+104.142.248.0/21
+160.33.161.0/24
+160.33.162.0/24
+160.33.166.0/23
+185.48.97.0/24
+192.166.248.0/24
+194.5.216.0/22
+199.21.232.0/21
+217.18.17.0/24
+217.18.18.0/24
+217.18.23.0/24
+217.18.24.0/24
+217.18.31.0/24
+69.36.129.0/24
+69.36.132.0/22
+69.36.137.0/24
+69.36.143.0/24
+94.102.240.0/24
+94.102.242.0/24
+94.102.254.0/24

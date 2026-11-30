@@ -1,5 +1,5 @@
 {
-  "version": "2026.09.14",
+  "version": "2026.11.30",
   "categories": [
     {
       "slug": "telegram",
@@ -96,9 +96,9 @@
       "name": "ChatGPT / OpenAI",
       "emoji": "🤖",
       "file": "chatgpt-openai.txt",
-      "domains": 13,
+      "domains": 16,
       "cidrs": 0,
-      "total": 13
+      "total": 16
     },
     {
       "slug": "google",
@@ -153,6 +153,15 @@
       "domains": 6,
       "cidrs": 0,
       "total": 6
+    },
+    {
+      "slug": "playstation",
+      "name": "PlayStation",
+      "emoji": "🎮",
+      "file": "playstation.txt",
+      "domains": 18,
+      "cidrs": 23,
+      "total": 41
     },
     {
       "slug": "minecraft",
