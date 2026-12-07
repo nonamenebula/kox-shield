@@ -4,7 +4,7 @@
 PATH=/opt/sbin:/opt/bin:/sbin:/usr/sbin:/usr/bin:/bin
 export PATH
 
-KOX_VERSION="2026.11.24.33"
+KOX_VERSION="2026.12.07.34"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="$(dirname "$0")/kox-lib.sh"
@@ -18,6 +18,7 @@ BACKUP_DIR="/opt/etc/xray/backups"
 XRAY_INIT="/opt/etc/init.d/S24xray"
 BOT_INIT="/opt/etc/init.d/S90kox-bot"
 HYSTERIA_BIN="/opt/sbin/hysteria"
+HYSTERIA_UPSTREAM="2.14.0"
 HYSTERIA_CONF="/opt/etc/hysteria/client.yaml"
 HYSTERIA_INIT="/opt/etc/init.d/S25hysteria"
 HYSTERIA_SOCKS_PORT="11888"
@@ -272,41 +273,112 @@ kox_install_watchdog_cron() {
     echo "$CRON_LINE" >> /opt/var/spool/cron/crontabs/root 2>/dev/null
 }
 
+# 0, если версия $1 старше $2. Обе в виде 2.9.2 или v2.9.2.
+kox_ver_lt() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    sub(/^v/, "", a); sub(/^v/, "", b)
+    n = split(a, A, "."); m = split(b, B, ".")
+    t = (n > m ? n : m)
+    for (i = 1; i <= t; i++) {
+      x = A[i] + 0; y = B[i] + 0
+      if (x < y) exit 0
+      if (x > y) exit 1
+    }
+    exit 1
+  }'
+}
+
+kox_hysteria_arch() {
+  _opkg_arch=$(opkg print-architecture 2>/dev/null | awk '{print $2}' | grep -v '^all$\|^noarch$' | tail -1)
+  _raw_arch="${_opkg_arch:-$(uname -m)}"
+  case "$_raw_arch" in
+    *aarch64*|*arm64*) echo arm64 ;;
+    *armv7*|*armv6*|*arm*) echo arm ;;
+    *mipsel*|*mipsle*|*mips64el*) echo mipsle ;;
+    *mips*) echo mips ;;
+    *x86_64*|*amd64*) echo amd64 ;;
+    *i?86*|*x86*) echo 386 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Кладёт бинарник v${HYSTERIA_UPSTREAM} в $1. На mips при несовместимом
+# hard-float повторяет загрузку варианта -sf.
+kox_hysteria_fetch() {
+  _dest="$1"
+  _arch=$(kox_hysteria_arch) || return 1
+  _url="https://github.com/apernet/hysteria/releases/download/app/v${HYSTERIA_UPSTREAM}/hysteria-linux-${_arch}"
+  curl -fsSL --max-time 90 "$_url" -o "$_dest" || return 1
+  chmod +x "$_dest" 2>/dev/null || return 1
+  if ! "$_dest" version >/dev/null 2>&1; then
+    case "$_arch" in
+      mips|mipsle)
+        curl -fsSL --max-time 90 "${_url}-sf" -o "$_dest" || return 1
+        chmod +x "$_dest" 2>/dev/null || return 1
+        "$_dest" version >/dev/null 2>&1 || return 1
+        ;;
+      *) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+kox_hysteria_current() {
+  "$HYSTERIA_BIN" version 2>/dev/null | sed -n 's/^Version:[[:space:]]*//p' | head -1
+}
+
+# Пакеты, без которых не работают подписка, списки и Xray.
+kox_upgrade_components() {
+  [ -x /opt/bin/opkg ] || return 0
+  info "Проверяю пакеты KOX..."
+  _xray_before=$(opkg list-installed 2>/dev/null | awk '/^xray-core /{print $3}')
+  opkg update >/dev/null 2>&1 || warn "opkg update не удался — ставлю из уже скачанного списка"
+  for _pkg in xray-core curl libcurl jq ca-certificates ca-bundle libopenssl libnghttp2 zlib cron iptables; do
+    opkg list-installed 2>/dev/null | grep -q "^${_pkg} " || continue
+    opkg upgrade "$_pkg" >/tmp/kox-opkg-up.log 2>&1
+    if grep -q "^Upgrading ${_pkg} " /tmp/kox-opkg-up.log 2>/dev/null; then
+      ok "${_pkg} обновлён"
+    fi
+  done
+  rm -f /tmp/kox-opkg-up.log
+  _xray_after=$(opkg list-installed 2>/dev/null | awk '/^xray-core /{print $3}')
+  if [ -n "$_xray_after" ] && [ "$_xray_before" != "$_xray_after" ]; then
+    KOX_PKG_UPDATED=1
+    ok "Xray ${_xray_before:-?} → ${_xray_after}"
+  fi
+}
+
 # Install hysteria binary + S25hysteria init (idempotent). Used on upgrade so
 # existing installs gain hysteria2 support. vless keeps working if this fails.
 kox_install_hysteria() {
   local INITD="/opt/etc/init.d"
   if [ -x "$HYSTERIA_BIN" ] && "$HYSTERIA_BIN" version >/dev/null 2>&1; then
-    ok "hysteria уже установлен"
+    _hy_now=$(kox_hysteria_current)
+    if [ -n "$_hy_now" ] && kox_ver_lt "$_hy_now" "$HYSTERIA_UPSTREAM"; then
+      info "Обновляю hysteria ${_hy_now} → v${HYSTERIA_UPSTREAM}..."
+      if kox_hysteria_fetch /tmp/hysteria.new; then
+        mv /tmp/hysteria.new "$HYSTERIA_BIN"
+        chmod +x "$HYSTERIA_BIN"
+        ok "hysteria v${HYSTERIA_UPSTREAM}"
+        KOX_HY_UPDATED=1
+      else
+        rm -f /tmp/hysteria.new
+        warn "hysteria не обновлена, остаётся ${_hy_now}"
+      fi
+    else
+      ok "hysteria уже установлен"
+    fi
   else
-    local OPKG_ARCH RAW_ARCH HY_ARCH HY_URL
-    OPKG_ARCH=$(opkg print-architecture 2>/dev/null | awk '{print $2}' | grep -v '^all$\|^noarch$' | tail -1)
-    RAW_ARCH="${OPKG_ARCH:-$(uname -m)}"
-    case "$RAW_ARCH" in
-      *aarch64*|*arm64*)     HY_ARCH="arm64" ;;
-      *armv7*|*armv6*|*arm*) HY_ARCH="arm" ;;
-      *mipsel*|*mipsle*|*mips64el*) HY_ARCH="mipsle" ;;
-      *mips*)                HY_ARCH="mips" ;;
-      *x86_64*|*amd64*)      HY_ARCH="amd64" ;;
-      *i?86*|*x86*)          HY_ARCH="386" ;;
-      *)                     HY_ARCH="" ;;
-    esac
-    if [ -z "$HY_ARCH" ]; then
-      warn "hysteria: не определена архитектура ($RAW_ARCH) — пропуск (vless работает)"
+    _hy_arch=$(kox_hysteria_arch) || _hy_arch=""
+    if [ -z "$_hy_arch" ]; then
+      warn "hysteria: не определена архитектура — пропуск (vless работает)"
     else
       mkdir -p "$(dirname "$HYSTERIA_BIN")"
-      HY_URL="https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-${HY_ARCH}"
-      if curl -fsSL --max-time 60 "$HY_URL" -o "$HYSTERIA_BIN" 2>/dev/null && [ -s "$HYSTERIA_BIN" ]; then
-        chmod +x "$HYSTERIA_BIN"
-        if ! "$HYSTERIA_BIN" version >/dev/null 2>&1; then
-          case "$HY_ARCH" in
-            mips|mipsle)
-              curl -fsSL --max-time 60 "${HY_URL}-sf" -o "$HYSTERIA_BIN" 2>/dev/null && chmod +x "$HYSTERIA_BIN" ;;
-          esac
-        fi
-        "$HYSTERIA_BIN" version >/dev/null 2>&1 && ok "hysteria установлен (${HY_ARCH})" || \
-          warn "hysteria не запускается на этом устройстве (vless работает)"
+      if kox_hysteria_fetch "$HYSTERIA_BIN"; then
+        ok "hysteria установлен (${_hy_arch})"
+        KOX_HY_UPDATED=1
       else
+        rm -f "$HYSTERIA_BIN"
         warn "hysteria: не удалось загрузить (vless работает)"
       fi
     fi
@@ -366,11 +438,19 @@ kox_upgrade_post() {
     printf 'KOX_FAILOVER_MINUTES="10"\n' >> "$KOXCONF"
     ok "KOX_FAILOVER_MINUTES=10 (авто-переключение при сбое VPN; 0 или 999 = выкл)"
   fi
+  kox_upgrade_components 2>/dev/null || true
   kox_install_hysteria 2>/dev/null || true
   if type kox_bypass_sync_subscription >/dev/null 2>&1; then
     if kox_bypass_sync_subscription force; then
       kox_bypass_refresh no-reload 2>/dev/null || true
       ok "Обход: адреса серверов из подписки"
+    fi
+  fi
+  if [ "${KOX_PKG_UPDATED:-0}" = 1 ] || [ "${KOX_HY_UPDATED:-0}" = 1 ]; then
+    if /opt/sbin/xray -test -config "$CONF" >/dev/null 2>&1; then
+      kox_restart || warn "Туннель после обновления компонентов не перезапустился"
+    else
+      warn "Новый Xray не принял конфиг — работающий процесс не трогал"
     fi
   fi
 }
