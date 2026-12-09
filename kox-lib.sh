@@ -570,20 +570,35 @@ kox_decode_remark() {
   kox_url_decode "$1"
 }
 
+# Одно значение без пробела, перевода строки, кавычек и обратного слэша.
+# Иначе вставка в config.json рвёт JSON: invalid character '\n' in string.
+kox_value_single_token() {
+  _v="$1"
+  [ -n "$_v" ] || return 1
+  _cr=$(printf '\r')
+  case "$_v" in
+    *'
+'*|*"${_cr}"*|*' '*|*'	'*|*'\\'*|*'"'*|*"'"*|*'|'*) return 1 ;;
+  esac
+  _n=$(printf '%s' "$_v" | wc -l | tr -d ' ')
+  [ "$_n" = "0" ] || return 1
+  return 0
+}
+
 # Домен: буквы, цифры, точки, дефис; минимум одна точка
 kox_validate_domain() {
   _d="$1"
-  [ -n "$_d" ] || return 1
+  kox_value_single_token "$_d" || return 1
   case "$_d" in
     *[\"\\\'\ \	\|\&\;]*|*..*) return 1 ;;
   esac
-  printf '%s' "$_d" | grep -qE '^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}$'
+  printf '%s\n' "$_d" | grep -qxE '^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}$'
 }
 
 # IPv4 или IPv4/CIDR (упрощённая проверка)
 kox_validate_ip_cidr() {
   _ip="$1"
-  [ -n "$_ip" ] || return 1
+  kox_value_single_token "$_ip" || return 1
   case "$_ip" in
     *[\"\\\'\ \	]*|*[\|\&\;]*) return 1 ;;
   esac
@@ -598,7 +613,37 @@ kox_validate_ip_cidr() {
       _ip="$_base"
       ;;
   esac
-  printf '%s' "$_ip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+  printf '%s\n' "$_ip" | grep -qxE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+}
+
+# Подменить конфиг только если новый файл — целый JSON.
+kox_config_commit() {
+  _tmp="$1"
+  _dst="${2:-/opt/etc/xray/config.json}"
+  if [ ! -s "$_tmp" ] || ! jq empty "$_tmp" >/dev/null 2>&1; then
+    rm -f "$_tmp"
+    return 1
+  fi
+  mv "$_tmp" "$_dst"
+}
+
+# Вставить готовую строку перед маркером. Значение не проходит через awk -v,
+# чтобы \n в тексте не стал настоящим переносом внутри кавычек.
+kox_config_insert_line() {
+  _file="$1"
+  _marker="$2"
+  _ins="$3"
+  [ -f "$_file" ] || return 1
+  [ -n "$_marker" ] || return 1
+  [ -n "$_ins" ] || return 1
+  _tmp="/tmp/kox-config-ins.$$"
+  KOX_INS_MARK="$_marker" KOX_INS_LINE="$_ins" awk '
+    BEGIN { m = ENVIRON["KOX_INS_MARK"]; line = ENVIRON["KOX_INS_LINE"] }
+    index($0, m) > 0 { print line }
+    { print }
+  ' "$_file" > "$_tmp" || { rm -f "$_tmp"; return 1; }
+  grep -qF "$_ins" "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 1; }
+  kox_config_commit "$_tmp" "$_file"
 }
 
 # Безопасная запись kox.conf (без sed-инъекций)
@@ -883,7 +928,8 @@ kox_bypass_ip_add() {
 kox_bypass_lan_add() {
   _ip="$1"
   [ -z "$_ip" ] && return 1
-  printf '%s' "$_ip" | grep -qE '^192\.168\.[0-9]+\.[0-9]+$' || return 1
+  kox_value_single_token "$_ip" || return 1
+  printf '%s\n' "$_ip" | grep -qxE '^192\.168\.[0-9]+\.[0-9]+$' || return 1
   mkdir -p "$(dirname "$KOX_BYPASS_LAN_FILE")"
   touch "$KOX_BYPASS_LAN_FILE"
   grep -qxF "$_ip" "$KOX_BYPASS_LAN_FILE" 2>/dev/null && return 0
@@ -932,7 +978,8 @@ kox_full_tunnel_apply() {
 kox_full_tunnel_add() {
   _ip="$1"
   [ -z "$_ip" ] && return 1
-  printf '%s' "$_ip" | grep -qE '^192\.168\.[0-9]+\.[0-9]+$' || return 1
+  kox_value_single_token "$_ip" || return 1
+  printf '%s\n' "$_ip" | grep -qxE '^192\.168\.[0-9]+\.[0-9]+$' || return 1
   mkdir -p "$(dirname "$KOX_FULL_TUNNEL_FILE")"
   touch "$KOX_FULL_TUNNEL_FILE"
   if [ -f "$KOX_BYPASS_LAN_FILE" ] && grep -qxF "$_ip" "$KOX_BYPASS_LAN_FILE" 2>/dev/null; then

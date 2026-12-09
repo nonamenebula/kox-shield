@@ -4,7 +4,7 @@
 PATH=/opt/sbin:/opt/bin:/sbin:/usr/sbin:/usr/bin:/bin
 export PATH
 
-KOX_VERSION="2026.12.07.34"
+KOX_VERSION="2026.12.09.35"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="$(dirname "$0")/kox-lib.sh"
@@ -797,12 +797,9 @@ kox_add_domain() {
     return 1
   fi
 
-  awk -v dom="$DOM" -v marker="$DOMAIN_MARKER" '
-    index($0, marker) > 0 {
-      print "          \"domain:" dom "\","
-    }
-    { print }
-  ' "$CONF" > /tmp/kox-config.tmp && mv /tmp/kox-config.tmp "$CONF"
+  _line=$(printf '          "domain:%s",' "$DOM")
+  kox_config_insert_line "$CONF" "$DOMAIN_MARKER" "$_line" \
+    || { fail "Конфиг не обновлён: строка сломала бы JSON"; return 1; }
 
   ok "Добавлен: ${W}${DOM}${N}"
   info "Перезапускаю Xray..."
@@ -838,12 +835,9 @@ kox_add_ip() {
     return 1
   fi
 
-  awk -v ip="$IP" -v marker="$IP_MARKER" '
-    index($0, marker) > 0 {
-      print "          \"" ip "\","
-    }
-    { print }
-  ' "$CONF" > /tmp/kox-config.tmp && mv /tmp/kox-config.tmp "$CONF"
+  _line=$(printf '          "%s",' "$IP")
+  kox_config_insert_line "$CONF" "$IP_MARKER" "$_line" \
+    || { fail "Конфиг не обновлён: строка сломала бы JSON"; return 1; }
 
   ok "Добавлен IP: ${W}${IP}${N}"
   kox_reload_config && ok "Xray перезапущен" || fail "Ошибка перезапуска"
@@ -1659,19 +1653,21 @@ _list_add_entries() {
   while IFS= read -r LINE; do
     case "$LINE" in '#'*|'') continue ;; esac
     if printf '%s' "$LINE" | grep -qE '^[0-9a-f:.]+/[0-9]+$'; then
+      kox_validate_ip_cidr "$LINE" || continue
       if grep -qF "\"${LINE}\"" "$CONF" 2>/dev/null; then
         SKIP_IP=$((SKIP_IP+1))
       elif grep -q "$IP_MARKER" "$CONF"; then
-        awk -v ip="$LINE" -v m="$IP_MARKER" 'index($0,m)>0{print "          \""ip"\","}{print}' \
-          "$CONF" > /tmp/kox-c.tmp && mv /tmp/kox-c.tmp "$CONF"
+        _line=$(printf '          "%s",' "$LINE")
+        kox_config_insert_line "$CONF" "$IP_MARKER" "$_line" || continue
         printf 'cidr:%s\n' "$LINE" >> "$APPLIED"; ADDED_IP=$((ADDED_IP+1))
       fi
     else
+      kox_validate_domain "$LINE" || continue
       if grep -qF "\"domain:${LINE}\"" "$CONF" 2>/dev/null; then
         SKIP_D=$((SKIP_D+1))
       elif grep -q "$DOMAIN_MARKER" "$CONF"; then
-        awk -v d="$LINE" -v m="$DOMAIN_MARKER" 'index($0,m)>0{print "          \"domain:"d"\","}{print}' \
-          "$CONF" > /tmp/kox-c.tmp && mv /tmp/kox-c.tmp "$CONF"
+        _line=$(printf '          "domain:%s",' "$LINE")
+        kox_config_insert_line "$CONF" "$DOMAIN_MARKER" "$_line" || continue
         printf 'domain:%s\n' "$LINE" >> "$APPLIED"; ADDED_D=$((ADDED_D+1))
       fi
     fi

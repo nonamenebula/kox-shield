@@ -956,9 +956,11 @@ h_add_domain() {
   if grep -qF "\"domain:${DOM}\"" "$CONF" 2>/dev/null; then
     update_menu "$CHAT" "⚠️ Домен <code>${DOM}</code> уже в списке"
   elif grep -q "$DOMAIN_MARKER" "$CONF"; then
-    awk -v d="$DOM" -v m="$DOMAIN_MARKER" \
-      'index($0,m)>0{print "          \"domain:"d"\","}{print}' \
-      "$CONF" > /tmp/kox-tmp.json && mv /tmp/kox-tmp.json "$CONF"
+    _line=$(printf '          "domain:%s",' "$DOM")
+    if ! kox_config_insert_line "$CONF" "$DOMAIN_MARKER" "$_line"; then
+      update_menu "$CHAT" "❌ <code>${DOM}</code> не записан: строка сломала бы конфиг"
+      return
+    fi
     "$XRAY_INIT" restart >/dev/null 2>&1
     update_menu "$CHAT" "✅ <code>${DOM}</code> добавлен, Xray перезапущен"
   else
@@ -996,9 +998,11 @@ h_add_ip() {
   if grep -qF "\"${IP}\"" "$CONF" 2>/dev/null; then
     update_menu "$CHAT" "⚠️ IP <code>${IP}</code> уже в конфиге"
   elif grep -q "$IP_MARKER" "$CONF"; then
-    awk -v ip="$IP" -v m="$IP_MARKER" \
-      'index($0,m)>0{print "          \""ip"\","}{print}' \
-      "$CONF" > /tmp/kox-tmp.json && mv /tmp/kox-tmp.json "$CONF"
+    _line=$(printf '          "%s",' "$IP")
+    if ! kox_config_insert_line "$CONF" "$IP_MARKER" "$_line"; then
+      update_menu "$CHAT" "❌ IP <code>${IP}</code> не записан: строка сломала бы конфиг"
+      return
+    fi
     "$XRAY_INIT" restart >/dev/null 2>&1
     update_menu "$CHAT" "✅ IP <code>${IP}</code> добавлен, Xray перезапущен"
   else
