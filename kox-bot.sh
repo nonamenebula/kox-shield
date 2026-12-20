@@ -1,9 +1,9 @@
 #!/bin/sh
-# KOX Shield Telegram Bot Daemon v3
-# Bot API 9.4+: colored buttons, sticky menu, clean chat
+# KOX Shield Telegram Bot Daemon v4
+# Bot API 10.1: rich-сообщения, один пульт на чат, обычный HTML как запасной режим
 # https://kox.nonamenebula.ru
 
-KOX_VERSION="2026.12.21.36"
+KOX_VERSION="2026.12.21.37"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="/opt/etc/kox-lib.sh"
@@ -19,10 +19,11 @@ BOT_LOG="/opt/var/log/kox-bot.log"
 OFFSET_FILE="/opt/etc/xray/.kox-bot-offset"
 LOCK_FILE="/tmp/kox-bot.lock"
 WAIT_FILE="/tmp/kox-bot-wait"
-# Sticky message: one message per chat, always edited in-place
-STICKY_FILE="/opt/etc/xray/.kox-bot-sticky"
 # id сообщения-пульта: экраны меняются в нём, а не новыми сообщениями.
-WIDGET_FILE="/opt/etc/xray/.kox-bot-widget"
+PANEL_FILE="/opt/etc/xray/.kox-bot-widget"
+NOTE_FILE="/tmp/kox-bot-note"
+# Чат, где запустили обновление: новый бот после перезапуска покажет в нём пульт.
+UPGRADE_PANEL_FILE="/tmp/kox-bot-upgrade-chat"
 XRAY_INIT="/opt/etc/init.d/S24xray"
 DOMAIN_MARKER="kox-custom-marker"
 IP_MARKER="192.0.2.255/32"
@@ -104,7 +105,7 @@ BOT_TOKEN="${KOX_BOT_TOKEN:-}"; ADMIN_ID="${KOX_ADMIN_ID:-}"
 API="https://api.telegram.org/bot${BOT_TOKEN}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$BOT_LOG"; }
-log "Bot v3 started. Admin=${ADMIN_ID:-NONE}"
+log "Bot v4 started. Admin=${ADMIN_ID:-NONE}"
 
 # Реальный VPN-сервер из kox.conf (в HY2 config.json address = 127.0.0.1).
 bot_current_server_host() {
@@ -176,32 +177,6 @@ bot_current_server_label() {
   printf '%s' "$HOST"
 }
 
-bot_failover_status_line() {
-  local cur pref back back_rm pref_rm line
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-  cur=$(bot_current_server_host)
-  pref="${KOX_PREFERRED_HOST:-}"
-  back="${KOX_BACKUP_HOST:-}"
-  back_rm="${KOX_BACKUP_REMARK:-}"
-  pref_rm="${KOX_PREFERRED_REMARK:-}"
-  [ -z "$pref" ] && return 0
-  if [ "$cur" = "$pref" ]; then
-    line="✅ <b>Активен основной сервер</b>: ${pref_rm}"
-  elif [ -n "$back" ] && [ "$cur" = "$back" ]; then
-    line="⚠️ <b>Сейчас на резервном</b>: ${back_rm}
-<code>${cur}</code>"
-  elif [ "$cur" != "$pref" ]; then
-    line="⚠️ <b>Активен другой сервер</b>: <code>${cur}</code>
-(не основной ${pref_rm})"
-  fi
-  [ -n "$line" ] && printf '%s\n' "$line"
-}
-
-# ── Sticky message helpers ─────────────────────────────────────────────────────
-sticky_save() { printf '%s' "$1" > "$STICKY_FILE"; }
-sticky_load() { cat "$STICKY_FILE" 2>/dev/null || echo ""; }
-sticky_clear() { rm -f "$STICKY_FILE"; }
-
 # ── Smart curl: proxy first, then direct fallback ─────────────────────────────
 # Tracks which mode is working to avoid repeated fallback overhead
 _CURL_MODE="proxy"  # proxy | direct
@@ -240,8 +215,14 @@ api_call() {
 
 answer_cb() {
   api_call "answerCallbackQuery" \
-    "$(jq -cn --arg i "$1" --arg t "${2:- }" '{callback_query_id:$i,text:$t}')" \
+    "$(jq -cn --arg i "$1" --arg t "$2" '{callback_query_id:$i} + (if $t == "" then {} else {text:$t} end)')" \
     > /dev/null
+}
+
+# Telegram принимает один ответ на нажатие. Всплывающий текст показывается только из него.
+cb_toast() {
+  [ -n "$CB_ID" ] && [ "${CB_DONE:-0}" = "0" ] && answer_cb "$CB_ID" "$1"
+  CB_DONE=1
 }
 
 send_typing() {
@@ -256,83 +237,57 @@ delete_msg() {
     "{\"chat_id\":${CHAT},\"message_id\":${MID}}" > /dev/null
 }
 
-# Заголовок приложения. Фон карточек даёт сам Telegram вокруг цитаты и кнопок.
-rich_banner() { :; }
+# ── Экран ─────────────────────────────────────────────────────────────────────
+# Любой экран: заголовок, строка-уведомление, содержимое, действия, нижнее меню.
+# Цвет кнопки: primary — главное действие экрана, success — включить и применить,
+# danger — выключить и удалить. Остальные кнопки без цвета.
 
-# Текст экрана становится страницей: заголовок, таблица пар «поле: значение», абзацы.
-rich_compose() {
-  printf '%s\n' "$1" | awk '
-    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
-    function close_table() { if (table) { print "</table>"; table = 0 } }
-    BEGIN { first = 1; table = 0; pre = 0 }
-    {
-      line = $0
-      if (pre) {
-        print line
-        if (line ~ /<\/pre>/) pre = 0
-        next
-      }
-      if (line ~ /<pre>/) {
-        close_table()
-        print line
-        if (line !~ /<\/pre>/) pre = 1
-        next
-      }
-      if (line ~ /^[ \t]*$/) { close_table(); next }
-      if (first) {
-        first = 0
-        print "<h3>" line "</h3>"
-        next
-      }
-      n = index(line, ":")
-      if (n > 1 && n <= 48) {
-        key = substr(line, 1, n - 1)
-        if (length(key) <= 42 && key !~ /<code/ && key !~ /http/) {
-          val = trim(substr(line, n + 1))
-          if (!table) { print "<table>"; table = 1 }
-          print "<tr><td>" key "</td><td>" val "</td></tr>"
-          next
-        }
-      }
-      close_table()
-      if (line ~ /^<(table|blockquote|h[1-6]|ul|ol|details|tg-)/) print line
-      else print "<p>" line "</p>"
-    }
-    END { close_table() }
-  '
+_rich_esc() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'; }
+_esc_stdin() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
+
+# btn ДЕЙСТВИЕ ТЕКСТ [primary|success|danger]
+btn() {
+  local st=""
+  [ -n "$3" ] && st=" style=\"$3\""
+  printf '<tg-button type="callback_data"%s data="%s">%s</tg-button>' "$st" "$1" "$(_rich_esc "$2")"
 }
 
-# Кнопки клавиатуры становятся кнопками внутри того же сообщения.
-kbd_to_tg() {
-  local KBD="$1" row n i btn text data style url copy st
-  [ -z "$KBD" ] && return 0
-  printf '%s' "$KBD" | jq -c '.inline_keyboard[]?' 2>/dev/null | while IFS= read -r row; do
-    printf '<tg-button-row>'
-    n=$(printf '%s' "$row" | jq 'length')
-    i=0
-    while [ "$i" -lt "$n" ]; do
-      btn=$(printf '%s' "$row" | jq -c ".[$i]")
-      text=$(printf '%s' "$btn" | jq -r '.text // ""' | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
-      data=$(printf '%s' "$btn" | jq -r '.callback_data // empty')
-      style=$(printf '%s' "$btn" | jq -r '.style // empty')
-      url=$(printf '%s' "$btn" | jq -r '.url // empty')
-      copy=$(printf '%s' "$btn" | jq -r '.copy_text.text // empty')
-      if [ -n "$data" ]; then
-        data=$(printf '%s' "$data" | sed 's/&/\&amp;/g; s/"/\&quot;/g; s/</\&lt;/g; s/>/\&gt;/g')
-        st=""
-        [ -n "$style" ] && st=" style=\"$style\""
-        printf '<tg-button type="callback_data"%s data="%s">%s</tg-button>' "$st" "$data" "$text"
-      elif [ -n "$copy" ]; then
-        copy=$(printf '%s' "$copy" | sed 's/&/\&amp;/g; s/"/\&quot;/g; s/</\&lt;/g; s/>/\&gt;/g')
-        printf '<tg-button type="copy_text" text="%s">%s</tg-button>' "$copy" "$text"
-      elif [ -n "$url" ]; then
-        url=$(printf '%s' "$url" | sed 's/&/\&amp;/g; s/"/\&quot;/g; s/</\&lt;/g; s/>/\&gt;/g')
-        printf '<tg-button type="url" url="%s">%s</tg-button>' "$url" "$text"
-      fi
-      i=$((i + 1))
-    done
-    printf '</tg-button-row>\n'
-  done
+btn_copy() {
+  printf '<tg-button type="copy_text" text="%s">%s</tg-button>' "$(_rich_esc "$1")" "$(_rich_esc "$2")"
+}
+
+row() {
+  printf '<tg-button-row>'
+  printf '%s' "$@"
+  printf '</tg-button-row>\n'
+}
+
+back_row() { row "$(btn "$1" "${2:-Назад}")"; }
+
+# Вывод команды блоком кода, без цветов терминала.
+pre_html() {
+  printf '<pre>%s</pre>' "$(printf '%s' "${1:-пусто}" | sed 's/\x1B\[[0-9;]*m//g' | _esc_stdin)"
+}
+
+note_set() { printf '%s' "$1" > "$NOTE_FILE"; }
+
+note_html() {
+  [ -s "$NOTE_FILE" ] || return 0
+  printf '<blockquote><b>%s</b></blockquote>' "$(_rich_esc "$(cat "$NOTE_FILE")")"
+  rm -f "$NOTE_FILE"
+}
+
+# Нижнее меню. Раздел, в котором находится экран, подсвечен.
+site_nav() {
+  local a="" b="" c="" d=""
+  case "$1" in
+    home) a=primary ;;
+    servers) b=primary ;;
+    domains) c=primary ;;
+    more) d=primary ;;
+  esac
+  row "$(btn menu Обзор "$a")" "$(btn servers_menu Серверы "$b")" \
+    "$(btn domains_menu Домены "$c")" "$(btn more_menu Ещё "$d")"
 }
 
 # Rich-HTML (Bot API 10.1) в обычный Telegram-HTML: kbd — кнопки строками, text — текст.
@@ -441,7 +396,7 @@ rich_enabled() { [ "${KOX_BOT_RICH:-1}" != "0" ]; }
 # Одно сообщение на весь пульт. Меняется содержимое, новое не шлётся и старое не удаляется.
 rich_show() {
   local CHAT="$1" HTML="$2" MID PAYLOAD RES DESC NEW EDIT_MID
-  MID=$(widget_load)
+  MID=$(panel_load)
   EDIT_MID="$MID"
   if rich_enabled; then
     if [ -n "$MID" ]; then
@@ -462,61 +417,63 @@ rich_show() {
       RES=$(api_call "sendRichMessage" "$PAYLOAD")
       if echo "$RES" | jq -e '.ok == true' >/dev/null 2>&1; then
         MID=$(echo "$RES" | jq -r '.result.message_id // ""')
-        [ -n "$MID" ] && widget_save "$MID"
+        [ -n "$MID" ] && panel_save "$MID"
         return 0
       fi
       log "sendRichMessage: $(echo "$RES" | jq -r '.description // "?"'), шлю обычным HTML"
     fi
   fi
   NEW=$(plain_show "$CHAT" "$HTML" "$EDIT_MID") || return 0
-  [ -n "$NEW" ] && widget_save "$NEW"
+  [ -n "$NEW" ] && panel_save "$NEW"
   return 0
 }
 
-# Нижняя панель, как в приложении.
-site_nav() {
-  cat <<'EOF'
-<tg-button-row>
-<tg-button type="callback_data" style="primary" data="menu">Обзор</tg-button>
-<tg-button type="callback_data" data="servers_menu">Серверы</tg-button>
-</tg-button-row>
-<tg-button-row>
-<tg-button type="callback_data" data="domains_menu">Домены</tg-button>
-<tg-button type="callback_data" data="more_menu">Ещё</tg-button>
-</tg-button-row>
-EOF
-}
-
-update_menu() {
-  local CHAT="$1" TEXT="$2" KBD="${3:-{\"inline_keyboard\":[]}}"
-  local HTML
-  HTML="$(rich_banner)
-$(rich_compose "$TEXT")
-$(kbd_to_tg "$KBD")
-$(site_nav)"
-  rich_show "$CHAT" "$HTML"
-}
-
-# Страница сайта: шапка, заголовок, содержимое, действия, нижнее меню.
+# update_page ЧАТ РАЗДЕЛ ЗАГОЛОВОК СОДЕРЖИМОЕ [КНОПКИ]
+# РАЗДЕЛ подсвечивает пункт меню: home, servers, domains, more; none — экран без меню.
 update_page() {
-  local CHAT="$1" TITLE="$2" BODY="$3" KBD="${4:-{\"inline_keyboard\":[]}}"
-  local HTML
-  HTML="$(rich_banner)
-<h2>${TITLE}</h2>
-${BODY}
-$(kbd_to_tg "$KBD")
-$(site_nav)"
+  local CHAT="$1" TAB="$2" HTML
+  HTML="<h2>$(_rich_esc "$3")</h2>
+$(note_html)
+${4}
+${5:-}"
+  [ "$TAB" != "none" ] && HTML="${HTML}
+$(site_nav "$TAB")"
   rich_show "$CHAT" "$HTML"
 }
 
-# Уведомление отдельным сообщением. Пульт не подменяется, пока по нему не нажмут.
+# Долгая операция: без кнопок, чтобы посреди работы не нажать другое.
+progress_page() { update_page "$1" none "$2" "$3"; }
+
+# confirm_page ЧАТ РАЗДЕЛ ЗАГОЛОВОК ТЕКСТ ДЕЙСТВИЕ КНОПКА СТИЛЬ ОТМЕНА
+confirm_page() {
+  update_page "$1" "$2" "$3" "<p>$4</p>" \
+    "$(row "$(btn "do_$5" "$6" "$7")" "$(btn "$8" Отмена)")"
+}
+
+# prompt_page ЧАТ ОЖИДАНИЕ ЗАГОЛОВОК ТЕКСТ ОТМЕНА
+prompt_page() {
+  printf '%s' "$2|$1" > "$WAIT_FILE"
+  update_page "$1" domains "$3" "<p>$4</p>" "$(back_row "$5" Отмена)"
+}
+
+panel_save() { printf '%s' "$1" > "$PANEL_FILE"; }
+panel_load() { cat "$PANEL_FILE" 2>/dev/null || echo ""; }
+
+# Пульт переезжает вниз чата: старое сообщение удаляется, следующий экран придёт новым.
+panel_reset() {
+  local MID
+  MID=$(panel_load)
+  [ -n "$MID" ] && delete_msg "$1" "$MID"
+  rm -f "$PANEL_FILE"
+}
+
+# Уведомление отдельным сообщением, без нижнего меню: rich_notice ЧАТ ЗАГОЛОВОК ТЕКСТ [КНОПКИ].
+# Нажатие на его кнопку делает это сообщение пультом.
 rich_notice() {
-  local CHAT="$1" TEXT="$2" KBD="${3:-}"
-  local HTML PAYLOAD RES
-  HTML="$(rich_banner)
-$(rich_compose "$TEXT")
-$(kbd_to_tg "$KBD")
-$(site_nav)"
+  local CHAT="$1" HTML PAYLOAD RES
+  HTML="<h2>$(_rich_esc "$2")</h2>
+${3}
+${4:-}"
   if rich_enabled; then
     PAYLOAD=$(jq -cn --argjson c "$CHAT" --arg html "$HTML" \
       '{chat_id:$c,rich_message:{html:$html}}')
@@ -527,229 +484,110 @@ $(site_nav)"
   plain_show "$CHAT" "$HTML" "" >/dev/null
 }
 
-# Send informational message (long text, no keyboard) — separate from sticky
-send_info() {
-  local CHAT="$1" TEXT="$2"
-  local PAYLOAD
-  PAYLOAD=$(jq -cn --argjson c "$CHAT" --arg t "$TEXT" \
-    '{chat_id:$c,text:$t,parse_mode:"HTML"}')
-  api_call "sendMessage" "$PAYLOAD" > /dev/null
-}
-
 # ── Register bot commands (shows "/" menu in Telegram input) ──────────────────
 setup_commands() {
   local CMDS
   CMDS=$(jq -cn '[
-    {"command":"menu",     "description":"🔑 Главное меню"},
-    {"command":"status",   "description":"📊 Статус VPN"},
-    {"command":"settings", "description":"⚙️ Настройки и failover"},
-    {"command":"on",       "description":"✅ Включить VPN"},
-    {"command":"off",      "description":"❌ Выключить VPN"},
-    {"command":"update",   "description":"⬆️ Обновить KOX Shield"},
-    {"command":"sub",      "description":"🔗 URL подписки"},
-    {"command":"help",     "description":"❓ Справка"}
+    {"command":"menu",     "description":"Пульт"},
+    {"command":"servers",  "description":"Серверы"},
+    {"command":"status",   "description":"Диагностика"},
+    {"command":"settings", "description":"Настройки"},
+    {"command":"on",       "description":"Включить туннель"},
+    {"command":"off",      "description":"Выключить туннель"},
+    {"command":"update",   "description":"Обновить KOX"},
+    {"command":"sub",      "description":"Задать ссылку подписки"},
+    {"command":"help",     "description":"Помощь"}
   ]')
   local RES
   RES=$(api_call "setMyCommands" "{\"commands\":${CMDS}}")
   log "setMyCommands: $(echo "$RES" | jq -r '.ok')"
 }
 
-# ── Keyboard layouts (Bot API 9.4 colored buttons) ────────────────────────────
-main_keyboard() {
-  printf '%s' '{
-    "inline_keyboard":[
-      [{"text":"📊 Статус","callback_data":"status"},
-       {"text":"🌐 Серверы →","callback_data":"servers_menu"}],
-      [{"text":"✅ Вкл VPN","callback_data":"do_on"},
-       {"text":"❌ Выкл VPN","callback_data":"confirm_off"}],
-      [{"text":"🔄 Рестарт VPN","callback_data":"confirm_restart"}],
-      [{"text":"📋 Домены и IP  →","callback_data":"domains_menu"},
-       {"text":"🛠 Инструменты  →","callback_data":"tools_menu"}],
-      [{"text":"⚙️ Настройки","callback_data":"settings"},
-       {"text":"❓ Помощь","callback_data":"help"}]
-    ]
-  }'
-}
-
-domains_keyboard() {
-  printf '%s' '{
-    "inline_keyboard":[
-      [{"text":"Список","callback_data":"list","style":"primary"},
-       {"text":"IP","callback_data":"list_ip"}],
-      [{"text":"Добавить","callback_data":"prompt_add"},
-       {"text":"Удалить","callback_data":"prompt_del"}],
-      [{"text":"Проверить","callback_data":"prompt_check"},
-       {"text":"Категории","callback_data":"listcats"}],
-      [{"text":"Добавить IP","callback_data":"prompt_add_ip"},
-       {"text":"Удалить IP","callback_data":"prompt_del_ip"}]
-    ]
-  }'
-}
-
-tools_keyboard() {
-  printf '%s' '{
-    "inline_keyboard":[
-      [{"text":"Логи","callback_data":"log","style":"primary"},
-       {"text":"Watchdog","callback_data":"watchdog_log"}],
-      [{"text":"Тест","callback_data":"test_config"},
-       {"text":"NAT","callback_data":"do_fix_nat"}],
-      [{"text":"Бэкапы","callback_data":"backup_menu"},
-       {"text":"Очистить логи","callback_data":"confirm_clearlog","style":"danger"}]
-    ]
-  }'
-}
-
-confirm_keyboard() {
-  printf '{"inline_keyboard":[[{"text":"✅ Да, подтверждаю","callback_data":"do_%s","style":"success"},{"text":"❌ Отмена","callback_data":"menu","style":"danger"}]]}' "$1"
-}
-
-back_keyboard() {
-  printf '{"inline_keyboard":[[{"text":"◀️ Назад в меню","callback_data":"menu","style":"primary"}]]}'
-}
-
-widget_save() { printf '%s' "$1" > "$WIDGET_FILE"; }
-widget_load() { cat "$WIDGET_FILE" 2>/dev/null || echo ""; }
-
-# Короткое состояние карточки. Лимит chat_data — 1024 байта.
-widget_state() {
-  local VPN=1 SRV PROTO PORT XRAY NAT CONN
-  [ -f /tmp/kox-vpn-off ] && VPN=0
-  SRV=$(bot_current_server_host 2>/dev/null || true)
-  [ -z "$SRV" ] && SRV="—"
-  SRV=$(printf '%s' "$SRV" | tr '\n' ' ' | cut -c1-42)
-  PROTO="${KOX_PROTO:-vless}"
-  PORT="${KOX_PORT:-443}"
-  pgrep xray >/dev/null 2>&1 && XRAY=1 || XRAY=0
-  iptables -t nat -L XRAY_REDIRECT 2>/dev/null | grep -q REDIRECT && NAT=1 || NAT=0
-  CONN=$(netstat -tn 2>/dev/null | grep ':10808' 2>/dev/null | wc -l | tr -d ' \n\r')
-  case "$CONN" in ''|*[!0-9]*) CONN=0 ;; esac
-  jq -cn --argjson vpn "$VPN" --arg srv "$SRV" --arg proto "$PROTO" --arg port "$PORT" \
-    --argjson xray "$XRAY" --argjson nat "$NAT" --argjson conn "$CONN" --arg ver "$KOX_VERSION" \
-    '{vpn:$vpn,srv:$srv,proto:$proto,port:$port,xray:$xray,nat:$nat,conn:$conn,ver:$ver}'
-}
-
-widget_refresh() {
-  local CHAT="$1"
-  rich_show "$CHAT" "$(rich_home_html)"
-}
-
-_rich_esc() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
-
-# Карточка главного экрана: HTML прямо в сообщении, кнопки внутри текста.
-rich_home_html() {
-  local DATA VPN SRV PROTO PORT XRAY NAT CONN VER VPN_L XRAY_L NAT_L
-  DATA=$(widget_state)
-  VPN=$(printf '%s' "$DATA" | jq -r '.vpn')
-  SRV=$(printf '%s' "$DATA" | jq -r '.srv')
-  PROTO=$(printf '%s' "$DATA" | jq -r '.proto')
-  PORT=$(printf '%s' "$DATA" | jq -r '.port')
-  XRAY=$(printf '%s' "$DATA" | jq -r '.xray')
-  NAT=$(printf '%s' "$DATA" | jq -r '.nat')
-  CONN=$(printf '%s' "$DATA" | jq -r '.conn')
-  VER=$(printf '%s' "$DATA" | jq -r '.ver')
-  if [ "$VPN" = "1" ]; then VPN_L="включён"; else VPN_L="выключен"; fi
-  if [ "$XRAY" = "1" ]; then XRAY_L="работает"; else XRAY_L="остановлен"; fi
-  if [ "$NAT" = "1" ]; then NAT_L="есть"; else NAT_L="нет"; fi
-  SRV=$(_rich_esc "$SRV")
-  PROTO=$(_rich_esc "$PROTO")
+h_home() {
+  local CHAT="$1" LABEL VPN XRAY HY="" ACT
+  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
   LABEL=$(bot_current_server_label)
-  LABEL=$(_rich_esc "$LABEL")
-  NOTE=""
-  if [ -f /tmp/kox-bot-note ]; then
-    NOTE=$(_rich_esc "$(cat /tmp/kox-bot-note)")
-    rm -f /tmp/kox-bot-note
+  pgrep xray >/dev/null 2>&1 && XRAY="работает" || XRAY="остановлен"
+  if [ "${KOX_PROTO:-vless}" = "hysteria2" ]; then
+    pgrep -f hysteria >/dev/null 2>&1 && HY="работает" || HY="остановлен"
+    HY="<tr><td>Hysteria</td><td>${HY}</td></tr>"
   fi
-  cat <<EOF
-<h1>KOX</h1>
-<blockquote>
-<p><b>${VPN_L}</b></p>
-<p>${LABEL}</p>
-<p>${PROTO}</p>
-</blockquote>
-EOF
-  [ -n "$NOTE" ] && printf '<p><b>%s</b></p>\n' "$NOTE"
-  cat <<'EOF'
-<tg-button-row>
-<tg-button type="callback_data" style="success" data="do_on">Включить</tg-button>
-<tg-button type="callback_data" style="danger" data="confirm_off">Выключить</tg-button>
-</tg-button-row>
-<tg-button-row>
-<tg-button type="callback_data" data="confirm_restart">Рестарт</tg-button>
-</tg-button-row>
-EOF
-  site_nav
+  if [ -f /tmp/kox-vpn-off ]; then
+    VPN="выключен"
+    ACT=$(btn do_on Включить success)
+  else
+    VPN="включён"
+    ACT=$(btn confirm_off Выключить danger)
+  fi
+  update_page "$CHAT" home "KOX Shield" "<table>
+<tr><td>Туннель</td><td><b>${VPN}</b></td></tr>
+<tr><td>Сервер</td><td>$(_rich_esc "${LABEL:-—}")</td></tr>
+<tr><td>Протокол</td><td>$(_rich_esc "${KOX_PROTO:-vless}")</td></tr>
+<tr><td>Xray</td><td>${XRAY}</td></tr>
+${HY}
+</table>" "$(row "$ACT" "$(btn confirm_restart Перезапустить)")"
 }
 
-h_widget_home() {
-  local CHAT="$1"
-  rich_show "$CHAT" "$(rich_home_html)"
+h_more() {
+  update_page "$1" more "Ещё" "<p>KOX Shield v${KOX_VERSION}</p>" \
+    "$(row "$(btn diag Диагностика)" "$(btn backup_menu Бэкапы)")
+$(row "$(btn settings Настройки)" "$(btn help Помощь)")"
 }
 
 # ── Handlers ──────────────────────────────────────────────────────────────────
 
-h_status() {
-  local CHAT="$1"
+h_diag() {
+  local CHAT="$1" VPN XRAY PORT IPT SRV CONN ERRSIZE
   send_typing "$CHAT"
-  local XRAY_OK PORT_OK IPT_OK VPN_ST SRV CONN ERRSIZE IPT_TCP
-  XRAY_OK=$(pgrep xray >/dev/null 2>&1 && echo "✅ запущен" || echo "❌ остановлен")
-  PORT_OK=$(netstat -tlnp 2>/dev/null | grep -q 10808 && echo "✅" || echo "❌")
-  IPT_OK=$(iptables -t nat -L XRAY_REDIRECT 2>/dev/null | grep -q REDIRECT && echo "✅" || echo "❌")
-  VPN_ST=$([ -f /tmp/kox-vpn-off ] && echo "❌ ВЫКЛЮЧЕН" || echo "✅ ВКЛЮЧЕН")
+  [ -f /tmp/kox-vpn-off ] && VPN="выключен" || VPN="включён"
+  pgrep xray >/dev/null 2>&1 && XRAY="работает" || XRAY="остановлен"
+  netstat -tln 2>/dev/null | grep -q ':10808 ' && PORT="слушает" || PORT="закрыт"
+  iptables -t nat -L XRAY_REDIRECT 2>/dev/null | grep -q REDIRECT && IPT="есть" || IPT="нет"
   SRV=$(bot_current_server_host)
   CONN=$(netstat -tn 2>/dev/null | grep ':10808' 2>/dev/null | wc -l | tr -d ' \n\r')
   case "$CONN" in ''|*[!0-9]*) CONN=0 ;; esac
-  ERRSIZE=$(ls -lh "$ERRLOG" 2>/dev/null | awk '{print $5}' || echo "—")
-  IPT_TCP=$(iptables -t nat -vL XRAY_REDIRECT 2>/dev/null | grep "REDIRECT.*tcp" | awk '{print $1" pkts"}' | head -1)
-  LABEL=$(bot_current_server_label)
-  update_page "$CHAT" "Статус" "<table>
-<tr><td>Туннель</td><td>${VPN_ST}</td></tr>
-<tr><td>Сервер</td><td><b>$(_rich_esc "$LABEL")</b></td></tr>
-<tr><td>Адрес</td><td><code>$(_rich_esc "${SRV:-—}")</code></td></tr>
-<tr><td>Xray</td><td>${XRAY_OK}</td></tr>
-<tr><td>Порт 10808</td><td>${PORT_OK}</td></tr>
-<tr><td>iptables</td><td>${IPT_OK}</td></tr>
-<tr><td>Соединения</td><td>${CONN}</td></tr>
-<tr><td>NAT TCP</td><td><code>$(_rich_esc "${IPT_TCP:-—}")</code></td></tr>
-<tr><td>Журнал ошибок</td><td><code>$(_rich_esc "${ERRSIZE:-—}")</code></td></tr>
-</table>" "$(back_keyboard)"
+  ERRSIZE=$(ls -lh "$ERRLOG" 2>/dev/null | awk '{print $5}')
+  update_page "$CHAT" more "Диагностика" "<table>
+<tr><td>Туннель</td><td>${VPN}</td></tr>
+<tr><td>Адрес сервера</td><td><code>$(_rich_esc "${SRV:-—}")</code></td></tr>
+<tr><td>Xray</td><td>${XRAY}</td></tr>
+<tr><td>Порт 10808</td><td>${PORT}</td></tr>
+<tr><td>Перехват трафика</td><td>${IPT}</td></tr>
+<tr><td>Соединений</td><td>${CONN}</td></tr>
+<tr><td>Журнал ошибок</td><td>$(_rich_esc "${ERRSIZE:-0}")</td></tr>
+<tr><td>Версия</td><td>v${KOX_VERSION}</td></tr>
+</table>" "$(row "$(btn log 'Журнал Xray')" "$(btn watchdog_log Watchdog)")
+$(row "$(btn test_config 'Проверить конфиг')" "$(btn do_fix_nat 'Починить NAT')")
+$(row "$(btn clean_legacy 'Старые VPN')" "$(btn confirm_clearlog 'Очистить журналы' danger)")
+$(back_row more_menu)"
 }
 
 h_servers_menu() {
-  local CHAT="$1"
-  local SUB_URL KBD _si _proto _srv _port _auth _sni _flow _hy
+  local CHAT="$1" SI PROTO PORT HY="" BODY KBD=""
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-  SUB_URL="${KOX_SUB_URL:-}"
-  _si=$(kox_show_server_info "$KOXCONF" "$CONF")
-  _proto=$(printf '%s\n' "$_si" | sed -n 's/^PROTO=//p')
-  _srv=$(printf '%s\n' "$_si" | sed -n 's/^SRV=//p')
-  _port=$(printf '%s\n' "$_si" | sed -n 's/^PORT=//p')
-  _auth=$(printf '%s\n' "$_si" | sed -n 's/^AUTH=//p')
-  _sni=$(printf '%s\n' "$_si" | sed -n 's/^SNI=//p')
-  _flow=$(printf '%s\n' "$_si" | sed -n 's/^FLOW=//p')
-  _hy=""
-  if [ "${_proto:-vless}" = "hysteria2" ]; then
-    pgrep -f hysteria >/dev/null 2>&1 && _hy="✅ HY2-клиент запущен" || _hy="❌ HY2-клиент не запущен"
+  SI=$(kox_show_server_info "$KOXCONF" "$CONF")
+  PROTO=$(printf '%s\n' "$SI" | sed -n 's/^PROTO=//p')
+  PORT=$(printf '%s\n' "$SI" | sed -n 's/^PORT=//p')
+  if [ "${PROTO:-vless}" = "hysteria2" ]; then
+    pgrep -f hysteria >/dev/null 2>&1 && HY="работает" || HY="остановлен"
+    HY="<tr><td>Hysteria</td><td>${HY}</td></tr>"
   fi
-
-  if [ -n "$SUB_URL" ]; then
-    KBD=$(jq -cn --arg sub "$SUB_URL" '{
-      "inline_keyboard":[
-        [{"text":"Сменить","callback_data":"switch_list","style":"primary"}],
-        [{"text":"Failover","callback_data":"failover_settings"},{"text":"Обновить подписку","callback_data":"do_update_sub"}],
-        [{"text":"Копировать ссылку","copy_text":{"text":$sub}}]
-      ]
-    }')
+  BODY="<table>
+<tr><td>Сейчас</td><td><b>$(_rich_esc "$(bot_current_server_label)")</b></td></tr>
+<tr><td>Протокол</td><td>$(_rich_esc "${PROTO:-vless}") · $(_rich_esc "${PORT:-443}")</td></tr>
+${HY}
+<tr><td>Основной</td><td>$(_rich_esc "${KOX_PREFERRED_REMARK:-не задан}")</td></tr>
+<tr><td>Резервный</td><td>$(_rich_esc "${KOX_BACKUP_REMARK:-не задан}")</td></tr>
+</table>"
+  if [ -n "${KOX_SUB_URL:-}" ]; then
+    KBD="$(row "$(btn switch_list 'Сменить сервер' primary)")
+$(row "$(btn failover_settings Failover)" "$(btn do_update_sub 'Обновить подписку')")
+$(row "$(btn_copy "$KOX_SUB_URL" 'Скопировать подписку')")"
   else
-    KBD='{"inline_keyboard":[[{"text":"◀️ Главное меню","callback_data":"menu"}]]}'
+    BODY="${BODY}
+<p>Подписка не задана. Отправьте боту <code>/sub ссылка</code>.</p>"
   fi
-
-  BODY="<blockquote>
-<p><b>$(_rich_esc "$(bot_current_server_label)")</b></p>
-<p>$(_rich_esc "${_proto:-vless}") · $(_rich_esc "${_port:-443}")</p>
-</blockquote>"
-  [ -n "$_hy" ] && BODY="${BODY}
-<p>${_hy}</p>"
-  update_page "$CHAT" "Серверы" "$BODY" "$KBD"
+  update_page "$CHAT" servers "Серверы" "$BODY" "$KBD"
 }
 
 # URL-decode %XX encoded string (handles UTF-8 / emoji, no python3 needed)
@@ -759,44 +597,33 @@ urldecode() {
 
 # Fetch subscription, show servers with names + ping
 h_switch_list() {
-  local CHAT="$1"
+  local CHAT="$1" SUB_URL RAW DECODED SERVERS CURRENT_SRV N ROWS="" LABEL
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-  local SUB_URL="${KOX_SUB_URL:-}"
-
+  SUB_URL="${KOX_SUB_URL:-}"
   if [ -z "$SUB_URL" ]; then
-    update_menu "$CHAT" "❌ <b>URL подписки не задан</b>
-
-Задайте его через команду:
-<code>/sub https://kox.nonamenebula.ru/c/TOKEN</code>" "$(back_keyboard)"
+    note_set "Подписка не задана: отправьте /sub и ссылку"
+    h_servers_menu "$CHAT"
     return
   fi
 
-  # Show loading message immediately
-  update_menu "$CHAT" "⏳ <b>Загружаю список серверов...</b>
+  progress_page "$CHAT" "Серверы" "<p>Загружаю подписку и меряю пинг до каждого сервера. Это несколько секунд.</p>"
 
-Измеряю пинг до каждого сервера, подождите ~5 сек."
-
-  local RAW DECODED
   RAW=$(tg_curl -fsSL --max-time 15 "$SUB_URL" 2>/dev/null)
   if [ -z "$RAW" ]; then
-    update_menu "$CHAT" "❌ Не удалось получить подписку
-
-URL: <code>${SUB_URL}</code>" "$(back_keyboard)"
+    note_set "Не удалось скачать подписку"
+    h_servers_menu "$CHAT"
     return
   fi
-
   DECODED=$(printf '%s' "$RAW" | base64 -d 2>/dev/null || printf '%s' "$RAW")
 
-  local SERVERS
   # Each line is a full vless:// (Reality) or hysteria2://|hy2:// (QUIC) URL
   SERVERS=$(printf '%s' "$DECODED" | grep -E "$KOX_URI_GREP")
   if [ -z "$SERVERS" ]; then
-    update_menu "$CHAT" "❌ Серверы не найдены в подписке." "$(back_keyboard)"
+    note_set "В подписке нет серверов"
+    h_servers_menu "$CHAT"
     return
   fi
 
-  local CURRENT_SRV
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
   CURRENT_SRV="${KOX_SERVER:-}"
   [ -z "$CURRENT_SRV" ] && CURRENT_SRV=$(grep -m1 '"address"' "$CONF" 2>/dev/null | sed 's/.*"address": *"\([^"]*\)".*/\1/')
 
@@ -821,83 +648,69 @@ URL: <code>${SUB_URL}</code>" "$(back_keyboard)"
     IDX=$((IDX+1))
   done
 
-  local N
   N=$(wc -l < /tmp/kox-servers.txt 2>/dev/null | tr -d ' ')
   if [ "${N:-0}" -eq 0 ]; then
-    update_menu "$CHAT" "❌ Не удалось разобрать серверы из подписки." "$(back_keyboard)"
+    note_set "Не удалось разобрать серверы из подписки"
+    h_servers_menu "$CHAT"
     return
   fi
 
-  # Build keyboard + info text (TAB-separated file)
-  local ROWS="" INFO_TEXT=""
   while IFS='	' read -r IDX HOST PORT REMARK PING_MS VLINE; do
     [ -z "$HOST" ] && continue
-    local MARK="" PING_ICON=""
-    [ "$HOST" = "$CURRENT_SRV" ] && MARK="✅ "
-    # Ping icon by latency
-    case "$PING_MS" in
-      —) PING_ICON="⚫" ;;
-      *)
-        local P_INT
-        P_INT=$(printf '%s' "$PING_MS" | cut -d. -f1)
-        if   [ "$P_INT" -lt 50  ] 2>/dev/null; then PING_ICON="🟢"
-        elif [ "$P_INT" -lt 120 ] 2>/dev/null; then PING_ICON="🟡"
-        elif [ "$P_INT" -lt 250 ] 2>/dev/null; then PING_ICON="🟠"
-        else PING_ICON="🔴"
-        fi
-        ;;
-    esac
-    local BTN_LABEL="${MARK}${REMARK}  ${PING_ICON} ${PING_MS} ms"
-    # Sanitize for JSON string: escape backslashes and double-quotes
-    BTN_LABEL=$(printf '%s' "$BTN_LABEL" | sed 's/\\/\\\\/g; s/"/\\"/g')
-    if [ "$HOST" = "$CURRENT_SRV" ]; then
-      ROWS="${ROWS},[{\"text\":\"${BTN_LABEL}\",\"callback_data\":\"srv_already_active\",\"style\":\"success\"}]"
+    if [ "$PING_MS" = "—" ]; then
+      LABEL="${REMARK} · нет ответа"
     else
-      ROWS="${ROWS},[{\"text\":\"${BTN_LABEL}\",\"callback_data\":\"switch_srv_${IDX}\"}]"
+      LABEL="${REMARK} · $(printf '%s' "$PING_MS" | cut -d. -f1) мс"
+    fi
+    if [ "$HOST" = "$CURRENT_SRV" ]; then
+      ROWS="${ROWS}$(row "$(btn srv_already_active "$LABEL" success)")
+"
+    else
+      ROWS="${ROWS}$(row "$(btn "switch_srv_${IDX}" "$LABEL")")
+"
     fi
   done < /tmp/kox-servers.txt
 
-  local KBD
-  KBD="{\"inline_keyboard\":[${ROWS#,},[{\"text\":\"Обновить\",\"callback_data\":\"switch_list\"}]]}"
-
-  update_page "$CHAT" "Серверы" "<p>Зелёная кнопка — текущий.</p>" "$KBD"
+  update_page "$CHAT" servers "Сменить сервер" "<p>Зелёный — текущий. Пинг меряется с роутера.</p>" \
+    "${ROWS}$(row "$(btn switch_list 'Обновить пинг')" "$(btn servers_menu Назад)")"
 }
 
 # Actually switch to the selected server (safe: backup + restore on failure)
 h_do_switch() {
   local CHAT="$1" IDX="$2"
+  local SRV_LINE VLESS_URL HOST PORT REMARK R RETRY SEL_PROTO CURRENT_SRV
 
   if [ ! -f /tmp/kox-servers.txt ]; then
-    update_menu "$CHAT" "❌ Список серверов устарел. Нажмите «Сменить сервер» снова." "$(back_keyboard)"
+    note_set "Список серверов устарел, откройте его заново"
+    h_servers_menu "$CHAT"
     return
   fi
 
   # Format: IDX<TAB>HOST<TAB>PORT<TAB>REMARK<TAB>PING<TAB>VLESS_URL
-  local SRV_LINE
   SRV_LINE=$(grep "^${IDX}	" /tmp/kox-servers.txt | head -1)
   if [ -z "$SRV_LINE" ]; then
-    update_menu "$CHAT" "❌ Сервер #${IDX} не найден. Нажмите «Сменить сервер» снова." "$(back_keyboard)"
+    note_set "Сервер не найден, откройте список заново"
+    h_servers_menu "$CHAT"
     return
   fi
 
-  local VLESS_URL HOST PORT REMARK
   HOST=$(printf '%s' "$SRV_LINE"   | cut -f2)
   PORT=$(printf '%s' "$SRV_LINE"   | cut -f3)
   REMARK=$(printf '%s' "$SRV_LINE" | cut -f4)
   VLESS_URL=$(printf '%s' "$SRV_LINE" | cut -f6-)
+  R="<p><b>$(_rich_esc "$REMARK")</b> · <code>$(_rich_esc "${HOST}:${PORT:-443}")</code></p>"
+  RETRY="$(row "$(btn switch_list 'Выбрать другой' primary)" "$(btn servers_menu Назад)")"
 
   # Active protocol of the selected server (vless | hysteria2)
-  local SEL_PROTO
   SEL_PROTO=$(uri_proto "$VLESS_URL")
 
   # Check if already connected to this server (compare vs kox.conf KOX_SERVER,
   # because in hysteria mode config.json holds 127.0.0.1, not the real host).
-  local CURRENT_SRV
   CURRENT_SRV=$(grep -m1 '^KOX_SERVER=' "$KOXCONF" 2>/dev/null | cut -d'"' -f2)
   [ -z "$CURRENT_SRV" ] && CURRENT_SRV=$(grep -m1 '"address"' "$CONF" 2>/dev/null | sed 's/.*"address": *"\([^"]*\)".*/\1/')
   if [ "$HOST" = "$CURRENT_SRV" ]; then
-    [ -n "$CB_ID" ] && api_call "answerCallbackQuery" \
-      "{\"callback_query_id\":\"${CB_ID}\",\"text\":\"✅ Уже подключено к этому серверу\"}" >/dev/null 2>&1
+    note_set "Вы уже на этом сервере"
+    h_servers_menu "$CHAT"
     return
   fi
 
@@ -915,17 +728,13 @@ h_do_switch() {
   SPX=$(urldecode "${SPX:-/}")
 
   if [ -z "$HOST" ] || { [ "$SEL_PROTO" = "vless" ] && [ -z "$UUID" ]; }; then
-    update_menu "$CHAT" "❌ Не удалось разобрать ссылку сервера #${IDX}" "$(back_keyboard)"
+    update_page "$CHAT" servers "Не удалось переключиться" \
+      "${R}<p>Ссылку этого сервера не получилось разобрать.</p>" "$RETRY"
     return
   fi
 
   send_typing "$CHAT"
-  update_menu "$CHAT" "🔍 <b>Шаг 1/4 — проверяю доступность сервера</b>
-
-<b>${REMARK}</b>
-<code>${HOST}:${PORT:-443}</code>
-
-Проверяю что порт ${PORT:-443} открыт..."
+  progress_page "$CHAT" "Переключение" "${R}<p>Шаг 1 из 4 · проверяю, что сервер отвечает</p>"
 
   # ── Pre-flight: verify TCP+TLS reachability BEFORE touching the working tunnel ──
   # If the new server is offline/unreachable, abort here with no rollback needed.
@@ -948,26 +757,12 @@ h_do_switch() {
   fi
 
   if [ "$PRE_OK" = "0" ]; then
-    update_menu "$CHAT" "❌ <b>Сервер недоступен — переключение отменено</b>
-
-<b>${REMARK}</b>
-<code>${HOST}:${PORT:-443}</code>
-
-Сервер не отвечает на TCP/ICMP пинги.
-Текущий VPN не тронут — связь сохранена.
-
-Попробуйте другой сервер из списка." \
-      "$(main_keyboard)"
+    update_page "$CHAT" servers "Сервер недоступен" \
+      "${R}<p>Сервер не отвечает. Текущее подключение не тронуто, связь работает.</p>" "$RETRY"
     return
   fi
 
-  update_menu "$CHAT" "📦 <b>Шаг 2/4 — применяю новый конфиг</b>
-
-<b>${REMARK}</b>
-<code>${HOST}:${PORT:-443}</code>
-
-✓ Сервер доступен
-Создаю резервную копию текущего конфига..."
+  progress_page "$CHAT" "Переключение" "${R}<p>Шаг 2 из 4 · сохраняю текущий конфиг и применяю новый</p>"
 
   # Backup current config and kox.conf
   cp "$CONF" /tmp/kox-config-backup.json 2>/dev/null
@@ -996,11 +791,8 @@ h_do_switch() {
     # Roll back config + kox.conf to the known-good backup.
     cp /tmp/kox-config-backup.json "$CONF" 2>/dev/null
     cp /tmp/kox-conf-backup "$KOXCONF" 2>/dev/null
-    update_menu "$CHAT" "❌ <b>Ошибка генерации конфига (jq)</b>
-
-Переключение отменено — текущий сервер не изменён.
-Попробуйте снова или проверьте лог: <code>kox log</code>" \
-      "$(main_keyboard)"
+    update_page "$CHAT" servers "Не удалось переключиться" \
+      "${R}<p>Новый конфиг не собрался, текущий сервер не изменён. Подробности: <code>kox log</code>.</p>" "$RETRY"
     return
   fi
 
@@ -1023,10 +815,7 @@ h_do_switch() {
     /opt/sbin/xray -config "$CONF" >> /opt/var/log/xray-err.log 2>&1 &
   fi
 
-  update_menu "$CHAT" "🚀 <b>Шаг 3/4 — перезапускаю Xray</b>
-
-<b>${REMARK}</b>
-<code>${HOST}:${PORT:-443}</code>"
+  progress_page "$CHAT" "Переключение" "${R}<p>Шаг 3 из 4 · перезапускаю Xray</p>"
 
   # Stage 1: wait for xray process + port 10808 to listen (up to 10 sec).
   XRAY_UP=0
@@ -1038,12 +827,7 @@ h_do_switch() {
     sleep 1
   done
 
-  update_menu "$CHAT" "🌐 <b>Шаг 4/4 — тестирую VPN-туннель</b>
-
-<b>${REMARK}</b>
-<code>${HOST}:${PORT:-443}</code>
-
-Делаю реальный запрос через Xray к api.telegram.org..."
+  progress_page "$CHAT" "Переключение" "${R}<p>Шаг 4 из 4 · проверяю туннель запросом к api.telegram.org</p>"
 
   # Stage 2: end-to-end VPN test — try to reach Telegram API through SOCKS proxy.
   # Trimmed to 4 attempts × 3s = ~12s max so user doesn't wait too long.
@@ -1063,81 +847,70 @@ h_do_switch() {
   fi
 
   if [ "$TUNNEL_OK" = "1" ]; then
-    printf '%s' "Подключено: ${REMARK}" > /tmp/kox-bot-note
+    note_set "Подключено: ${REMARK}"
     bot_cache_server_label "$HOST" "$REMARK"
-    h_widget_home "$CHAT"
-  else
-    # Auto-revert: VPN test failed, restore the previous working config
-    local FAIL_REASON
-    if [ "$XRAY_UP" = "0" ]; then
-      FAIL_REASON="Xray не запустился (порт 10808 не открылся)"
-    else
-      FAIL_REASON="Reality-туннель не работает (xray не может достучаться до сервера)"
-    fi
-
-    update_menu "$CHAT" "⏪ <b>Тест провален — откатываю конфиг</b>
-
-<b>Причина:</b> ${FAIL_REASON}
-
-Восстанавливаю предыдущий рабочий сервер..."
-
-    cp /tmp/kox-config-backup.json "$CONF" 2>/dev/null
-    cp /tmp/kox-conf-backup "$KOXCONF" 2>/dev/null
-    # Restore hysteria client state to match the rolled-back config.
-    PREV_PROTO=$(grep -m1 '^KOX_PROTO=' "$KOXCONF" 2>/dev/null | cut -d'"' -f2)
-    if [ "$PREV_PROTO" = "hysteria2" ]; then
-      bot_hysteria_start
-    else
-      bot_hysteria_stop
-    fi
-    killall xray 2>/dev/null; sleep 2
-    if [ -x "$XRAY_INIT" ]; then
-      "$XRAY_INIT" start >/dev/null 2>&1
-    else
-      /opt/sbin/xray -config "$CONF" >> /opt/var/log/xray-err.log 2>&1 &
-    fi
-    # Wait for rollback xray to come up
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-      pgrep xray >/dev/null 2>&1 && netstat -ln 2>/dev/null | grep -q ':10808 ' && break
-      sleep 1
-    done
-    # Verify rollback tunnel works (3 attempts × 3s = 9s)
-    ROLLBACK_STATUS="⚠ туннель не отвечает — проверьте VPN вручную"
-    for i in 1 2 3; do
-      RC=$(curl -s -o /dev/null -w "%{http_code}" \
-        -x socks5h://127.0.0.1:10809 --max-time 3 \
-        "https://api.telegram.org" 2>/dev/null)
-      case "$RC" in
-        000|"") sleep 1 ;;
-        *)      ROLLBACK_STATUS="✓ туннель восстановлен (HTTP $RC)"; break ;;
-      esac
-    done
-
-    update_menu "$CHAT" "❌ <b>Переключение отменено</b>
-
-<b>Причина:</b> ${FAIL_REASON}
-
-Восстановлен предыдущий конфиг:
-${ROLLBACK_STATUS}
-
-Попробуйте другой сервер из списка." \
-      "$(main_keyboard)"
+    h_home "$CHAT"
+    return
   fi
+
+  # Auto-revert: VPN test failed, restore the previous working config
+  local FAIL_REASON ROLLBACK_STATUS
+  if [ "$XRAY_UP" = "0" ]; then
+    FAIL_REASON="Xray не запустился: порт 10808 не открылся"
+  else
+    FAIL_REASON="Туннель через новый сервер не работает"
+  fi
+
+  progress_page "$CHAT" "Откат" "${R}<p>${FAIL_REASON}. Возвращаю прежний сервер.</p>"
+
+  cp /tmp/kox-config-backup.json "$CONF" 2>/dev/null
+  cp /tmp/kox-conf-backup "$KOXCONF" 2>/dev/null
+  # Restore hysteria client state to match the rolled-back config.
+  PREV_PROTO=$(grep -m1 '^KOX_PROTO=' "$KOXCONF" 2>/dev/null | cut -d'"' -f2)
+  if [ "$PREV_PROTO" = "hysteria2" ]; then
+    bot_hysteria_start
+  else
+    bot_hysteria_stop
+  fi
+  killall xray 2>/dev/null; sleep 2
+  if [ -x "$XRAY_INIT" ]; then
+    "$XRAY_INIT" start >/dev/null 2>&1
+  else
+    /opt/sbin/xray -config "$CONF" >> /opt/var/log/xray-err.log 2>&1 &
+  fi
+  # Wait for rollback xray to come up
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep xray >/dev/null 2>&1 && netstat -ln 2>/dev/null | grep -q ':10808 ' && break
+    sleep 1
+  done
+  # Verify rollback tunnel works (3 attempts × 3s = 9s)
+  ROLLBACK_STATUS="туннель не отвечает, проверьте VPN вручную"
+  for i in 1 2 3; do
+    RC=$(curl -s -o /dev/null -w "%{http_code}" \
+      -x socks5h://127.0.0.1:10809 --max-time 3 \
+      "https://api.telegram.org" 2>/dev/null)
+    case "$RC" in
+      000|"") sleep 1 ;;
+      *)      ROLLBACK_STATUS="связь восстановлена"; break ;;
+    esac
+  done
+
+  update_page "$CHAT" servers "Переключение отменено" \
+    "${R}<p>${FAIL_REASON}.</p><p>Вернул прежний сервер: ${ROLLBACK_STATUS}.</p>" "$RETRY"
 }
 
 h_on() {
   local CHAT="$1"
   rm -f /tmp/kox-vpn-off
   if type kox_apply_nat_rules >/dev/null 2>&1 && kox_apply_nat_rules; then
-    printf '%s' "Туннель включён" > /tmp/kox-bot-note
-    h_widget_home "$CHAT"
+    note_set "Туннель включён"
   elif NAT=$(ls /opt/etc/ndm/netfilter.d/*nat.sh 2>/dev/null | head -1) && [ -n "$NAT" ] && sh "$NAT" 2>/dev/null; then
     sh "$NAT" ip6tables 2>/dev/null || true
-    printf '%s' "Туннель включён" > /tmp/kox-bot-note
-    h_widget_home "$CHAT"
+    note_set "Туннель включён"
   else
-    update_menu "$CHAT" "❌ Ошибка применения iptables правил"
+    note_set "Не удалось применить правила iptables"
   fi
+  h_home "$CHAT"
 }
 
 h_off() {
@@ -1152,8 +925,8 @@ h_off() {
   ip6tables -t nat -D PREROUTING -i br0 -p tcp -j XRAY_REDIRECT 2>/dev/null || true
   ip6tables -t mangle -D PREROUTING -i br0 -p udp --dport 443 -j DROP 2>/dev/null || true
   ip6tables -t nat -X XRAY_REDIRECT 2>/dev/null || true
-  printf '%s' "Туннель выключен, трафик идёт напрямую" > /tmp/kox-bot-note
-  h_widget_home "$CHAT"
+  note_set "Туннель выключен, трафик идёт напрямую"
+  h_home "$CHAT"
 }
 
 h_restart() {
@@ -1170,107 +943,82 @@ h_restart() {
     sleep 1
   fi
   if pgrep xray >/dev/null 2>&1; then
-    printf '%s' "VPN перезапущен" > /tmp/kox-bot-note
-    h_widget_home "$CHAT"
+    note_set "VPN перезапущен"
   else
-    update_menu "$CHAT" "❌ <b>Xray не запустился!</b>
-Нажмите 📝 Логи для диагностики."
+    note_set "Xray не запустился. Причину ищите в Ещё → Диагностика → Журнал Xray"
   fi
+  h_home "$CHAT"
 }
 
 h_test() {
-  local CHAT="$1"
+  local CHAT="$1" RESULT
   send_typing "$CHAT"
-  local RESULT
   RESULT=$(/opt/sbin/xray -test -config "$CONF" 2>&1 | tail -3)
   if echo "$RESULT" | grep -q "Configuration OK"; then
-    update_menu "$CHAT" "🔧 <b>Тест конфига</b>
-
-✅ Конфигурация корректна"
+    note_set "Конфиг Xray в порядке"
+    h_diag "$CHAT"
   else
-    update_menu "$CHAT" "🔧 <b>Тест конфига</b>
-
-❌ Ошибка:
-<code>${RESULT}</code>"
+    update_page "$CHAT" more "Проверка конфига" "<p>Xray нашёл ошибку:</p>
+$(pre_html "$RESULT")" "$(back_row diag)"
   fi
 }
 
+h_domains_menu() {
+  local CHAT="$1" ND NI NC
+  ND=$(grep '"domain:' "$CONF" 2>/dev/null | grep -vc 'kox-custom-marker')
+  NI=$(grep -E '"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+"' "$CONF" 2>/dev/null | grep -vc '192\.0\.2\.255')
+  NC=$(grep -vc '^$' "${KOX_LISTS_DIR}/kox-lists-loaded.conf" 2>/dev/null)
+  update_page "$CHAT" domains "Домены" "<table>
+<tr><td>Домены в туннеле</td><td><b>${ND:-0}</b></td></tr>
+<tr><td>IP и подсети</td><td>${NI:-0}</td></tr>
+<tr><td>Категории</td><td>${NC:-0}</td></tr>
+</table>" "$(row "$(btn prompt_add Добавить primary)" "$(btn prompt_del Удалить)")
+$(row "$(btn prompt_check Проверить)" "$(btn list Список)")
+$(row "$(btn list_ip 'IP-адреса')" "$(btn listcats Категории)")"
+}
+
 h_list() {
-  local CHAT="$1"
+  local CHAT="$1" COUNT DOMAINS NOTE=""
   send_typing "$CHAT"
-  local COUNT
-  COUNT=$(grep '"domain:' "$CONF" 2>/dev/null | grep -v 'kox-custom-marker' | wc -l | tr -d ' ')
-  local DOMAINS
+  COUNT=$(grep '"domain:' "$CONF" 2>/dev/null | grep -vc 'kox-custom-marker')
   DOMAINS=$(grep '"domain:' "$CONF" 2>/dev/null | grep -v 'kox-custom-marker' | \
     sed 's/.*"domain:\([^"]*\)".*/\1/' | sort | head -50)
-  local NOTE=""
-  [ "$COUNT" -gt 50 ] && NOTE="<p><i>первые 50 из ${COUNT}</i></p>"
-  DOMAINS=$(printf '%s' "$DOMAINS" | sed 's/&/\&amp;/g; s/</\&lt;/g')
-  update_page "$CHAT" "Домены в туннеле" "<p>Всего: <b>${COUNT}</b></p>
-<pre>${DOMAINS}</pre>
-${NOTE}" "$(domains_keyboard)"
+  [ "${COUNT:-0}" -gt 50 ] && NOTE="<p><i>Показаны первые 50 из ${COUNT}.</i></p>"
+  update_page "$CHAT" domains "Домены в туннеле" "<p>Всего: <b>${COUNT:-0}</b></p>
+$(pre_html "$DOMAINS")
+${NOTE}" "$(back_row domains_menu)"
 }
 
 h_list_ip() {
-  local CHAT="$1"
-  local IPS IPV6
+  local CHAT="$1" IPS IPV6
   IPS=$(grep -E '"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+"' "$CONF" 2>/dev/null | \
     grep -v '192\.0\.2\.255' | sed 's/.*"\([0-9./]*\)".*/\1/')
   IPV6=$(grep -E '"[0-9a-f:]+/[0-9]+"' "$CONF" 2>/dev/null | \
     sed 's/.*"\([0-9a-f:./]*\)".*/\1/')
-  IPS=$(printf '%s' "${IPS:-пусто}" | sed 's/&/\&amp;/g; s/</\&lt;/g')
-  IPV6=$(printf '%s' "${IPV6:-пусто}" | sed 's/&/\&amp;/g; s/</\&lt;/g')
-  update_page "$CHAT" "IP и подсети" "<p><b>IPv4</b></p>
-<pre>${IPS}</pre>
+  update_page "$CHAT" domains "IP и подсети" "<p><b>IPv4</b></p>
+$(pre_html "$IPS")
 <p><b>IPv6</b></p>
-<pre>${IPV6}</pre>" "$(domains_keyboard)"
+$(pre_html "$IPV6")" "$(row "$(btn prompt_add_ip 'Добавить IP' primary)" "$(btn prompt_del_ip 'Удалить IP')")
+$(back_row domains_menu)"
 }
 
 h_log() {
-  local CHAT="$1"
+  local CHAT="$1" LOGS
   send_typing "$CHAT"
-  local LOGS
   LOGS=$(tail -25 "$ERRLOG" 2>/dev/null | grep -v "^$" | tail -c 3000)
-  [ -z "$LOGS" ] && LOGS="Лог пуст — ошибок нет"
-  LOGS=$(printf '%s' "$LOGS" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
-  update_page "$CHAT" "Журнал Xray" "<pre>${LOGS}</pre>" \
-    "$(printf '{"inline_keyboard":[[{"text":"◀️ Инструменты","callback_data":"tools_menu"}]]}')"
-}
-
-h_stats() {
-  local CHAT="$1"
-  send_typing "$CHAT"
-  local CONN ERRSIZE ACCSIZE IPT_TCP IPT_UDP
-  CONN=$(netstat -tn 2>/dev/null | grep ':10808' 2>/dev/null | wc -l | tr -d ' \n\r')
-  case "$CONN" in ''|*[!0-9]*) CONN=0 ;; esac
-  ERRSIZE=$(ls -lh "$ERRLOG" 2>/dev/null | awk '{print $5}' || echo "0B")
-  ACCSIZE=$(ls -lh /opt/var/log/xray-acc.log 2>/dev/null | awk '{print $5}' || echo "0B")
-  IPT_TCP=$(iptables -t nat -vL XRAY_REDIRECT 2>/dev/null | \
-    grep "REDIRECT.*tcp" | awk '{print $1" пак / "$2}')
-  IPT_UDP=$(iptables -t nat -vL XRAY_REDIRECT 2>/dev/null | \
-    grep "REDIRECT.*udp" | awk '{print $1" пак / "$2}')
-  update_menu "$CHAT" "📈 <b>Статистика трафика:</b>
-
-Соединений через Xray: <code>${CONN}</code>
-
-iptables TCP: <code>${IPT_TCP:-?}</code>
-iptables UDP: <code>${IPT_UDP:-?}</code>
-
-err.log:  <code>${ERRSIZE}</code>
-acc.log:  <code>${ACCSIZE}</code>"
+  update_page "$CHAT" more "Журнал Xray" "$(pre_html "${LOGS:-Журнал пуст, ошибок нет}")" "$(back_row diag)"
 }
 
 h_backup() {
-  local CHAT="$1"
-  send_typing "$CHAT"
+  local CHAT="$1" TS
   mkdir -p /opt/etc/xray/backups
-  local TS
   TS=$(date +%Y%m%d_%H%M%S)
-  cp "$CONF" "/opt/etc/xray/backups/config_${TS}.json"
-  update_menu "$CHAT" "💾 <b>Бэкап создан</b>
-
-<code>config_${TS}.json</code>" \
-    "$(printf '{"inline_keyboard":[[{"text":"◀️ Бэкапы","callback_data":"backup_menu"}]]}')"
+  if cp "$CONF" "/opt/etc/xray/backups/config_${TS}.json"; then
+    note_set "Бэкап создан: config_${TS}.json"
+  else
+    note_set "Не удалось создать бэкап"
+  fi
+  h_backup_menu "$CHAT"
 }
 
 h_clearlog() {
@@ -1278,30 +1026,28 @@ h_clearlog() {
   printf '' > "$ERRLOG" 2>/dev/null || true
   printf '' > "/opt/var/log/xray-acc.log" 2>/dev/null || true
   printf '' > "$BOT_LOG" 2>/dev/null || true
-  update_menu "$CHAT" "🗑️ <b>Логи очищены</b>
-
-xray-err.log, xray-acc.log, kox-bot.log обнулены."
+  note_set "Журналы очищены"
+  h_diag "$CHAT"
 }
 
 h_add_domain() {
   local CHAT="$1" DOM="$2"
-  kox_validate_domain "$DOM" || {
-    update_menu "$CHAT" "❌ Некорректный домен: <code>${DOM}</code>"
-    return
-  }
-  if grep -qF "\"domain:${DOM}\"" "$CONF" 2>/dev/null; then
-    update_menu "$CHAT" "⚠️ Домен <code>${DOM}</code> уже в списке"
+  if ! kox_validate_domain "$DOM"; then
+    note_set "Некорректный домен: ${DOM}"
+  elif grep -qF "\"domain:${DOM}\"" "$CONF" 2>/dev/null; then
+    note_set "${DOM} уже в туннеле"
   elif grep -q "$DOMAIN_MARKER" "$CONF"; then
     _line=$(printf '          "domain:%s",' "$DOM")
-    if ! kox_config_insert_line "$CONF" "$DOMAIN_MARKER" "$_line"; then
-      update_menu "$CHAT" "❌ <code>${DOM}</code> не записан: строка сломала бы конфиг"
-      return
+    if kox_config_insert_line "$CONF" "$DOMAIN_MARKER" "$_line"; then
+      "$XRAY_INIT" restart >/dev/null 2>&1
+      note_set "${DOM} добавлен, Xray перезапущен"
+    else
+      note_set "${DOM} не записан: строка сломала бы конфиг"
     fi
-    "$XRAY_INIT" restart >/dev/null 2>&1
-    update_menu "$CHAT" "✅ <code>${DOM}</code> добавлен, Xray перезапущен"
   else
-    update_menu "$CHAT" "❌ Маркер не найден в конфиге"
+    note_set "В конфиге нет метки для своих доменов"
   fi
+  h_domains_menu "$CHAT"
 }
 
 h_del_domain() {
@@ -1310,156 +1056,130 @@ h_del_domain() {
     grep -vF "\"domain:${DOM}\"" "$CONF" > /tmp/kox-tmp.json && \
       mv /tmp/kox-tmp.json "$CONF"
     "$XRAY_INIT" restart >/dev/null 2>&1
-    update_menu "$CHAT" "✅ <code>${DOM}</code> удалён, Xray перезапущен"
+    note_set "${DOM} удалён, Xray перезапущен"
   else
-    update_menu "$CHAT" "⚠️ Домен <code>${DOM}</code> не найден"
+    note_set "${DOM} нет в туннеле"
   fi
+  h_domains_menu "$CHAT"
 }
 
 h_check_domain() {
   local CHAT="$1" DOM="$2"
   if grep -qF "\"domain:${DOM}\"" "$CONF" 2>/dev/null; then
-    update_menu "$CHAT" "✅ <code>${DOM}</code> → через туннель VPN"
+    note_set "${DOM} идёт через туннель"
   else
-    update_menu "$CHAT" "ℹ️ <code>${DOM}</code> → прямое соединение"
+    note_set "${DOM} идёт напрямую"
   fi
+  h_domains_menu "$CHAT"
 }
 
 h_add_ip() {
   local CHAT="$1" IP="$2"
-  kox_validate_ip_cidr "$IP" || {
-    update_menu "$CHAT" "❌ Некорректный IP/CIDR: <code>${IP}</code>"
-    return
-  }
-  if grep -qF "\"${IP}\"" "$CONF" 2>/dev/null; then
-    update_menu "$CHAT" "⚠️ IP <code>${IP}</code> уже в конфиге"
+  if ! kox_validate_ip_cidr "$IP"; then
+    note_set "Некорректный IP или подсеть: ${IP}"
+  elif grep -qF "\"${IP}\"" "$CONF" 2>/dev/null; then
+    note_set "${IP} уже в туннеле"
   elif grep -q "$IP_MARKER" "$CONF"; then
     _line=$(printf '          "%s",' "$IP")
-    if ! kox_config_insert_line "$CONF" "$IP_MARKER" "$_line"; then
-      update_menu "$CHAT" "❌ IP <code>${IP}</code> не записан: строка сломала бы конфиг"
-      return
+    if kox_config_insert_line "$CONF" "$IP_MARKER" "$_line"; then
+      "$XRAY_INIT" restart >/dev/null 2>&1
+      note_set "${IP} добавлен, Xray перезапущен"
+    else
+      note_set "${IP} не записан: строка сломала бы конфиг"
     fi
-    "$XRAY_INIT" restart >/dev/null 2>&1
-    update_menu "$CHAT" "✅ IP <code>${IP}</code> добавлен, Xray перезапущен"
   else
-    update_menu "$CHAT" "❌ IP маркер не найден в конфиге"
+    note_set "В конфиге нет метки для своих IP"
   fi
+  h_list_ip "$CHAT"
 }
 
 h_del_ip() {
   local CHAT="$1" IP="$2"
-  kox_validate_ip_cidr "$IP" || {
-    update_menu "$CHAT" "❌ Некорректный IP/CIDR: <code>${IP}</code>"
-    return
-  }
-  if grep -qF "\"${IP}\"" "$CONF" 2>/dev/null; then
+  if ! kox_validate_ip_cidr "$IP"; then
+    note_set "Некорректный IP или подсеть: ${IP}"
+  elif grep -qF "\"${IP}\"" "$CONF" 2>/dev/null; then
     grep -vF "\"${IP}\"" "$CONF" > /tmp/kox-tmp.json && mv /tmp/kox-tmp.json "$CONF"
     "$XRAY_INIT" restart >/dev/null 2>&1
-    update_menu "$CHAT" "✅ IP <code>${IP}</code> удалён, Xray перезапущен"
+    note_set "${IP} удалён, Xray перезапущен"
   else
-    update_menu "$CHAT" "⚠️ IP <code>${IP}</code> не найден"
+    note_set "${IP} нет в туннеле"
   fi
+  h_list_ip "$CHAT"
 }
 
 h_fix_nat() {
-  local CHAT="$1"
+  local CHAT="$1" OUT
   send_typing "$CHAT"
-  OUT=$(/opt/bin/kox fix-nat 2>&1 | sed 's/\x1B\[[0-9;]*m//g' | tail -8)
-  update_menu "$CHAT" "🔧 <b>Fix NAT (YouTube / QUIC)</b>
-
-<pre>$(printf '%s' "$OUT")</pre>" "$(tools_back_keyboard)"
+  OUT=$(/opt/bin/kox fix-nat 2>&1 | tail -8)
+  update_page "$CHAT" more "Починка NAT" "<p>Правила перехвата для YouTube и QUIC пересобраны.</p>
+$(pre_html "$OUT")" "$(back_row diag)"
 }
 
 h_switch_auto() {
-  local CHAT="$1"
-  send_typing "$CHAT"
-  update_menu "$CHAT" "⏳ <b>Auto-failover...</b>
-
-Проверяю серверы из подписки (резервный — первым, если задан)."
-  OUT=$(/opt/bin/kox switch-auto 2>&1 | sed 's/\x1B\[[0-9;]*m//g' | tail -15)
-  update_menu "$CHAT" "🔀 <b>Auto-failover</b>
-
-<pre>$(printf '%s' "$OUT")</pre>" \
-    "$(printf '{"inline_keyboard":[[{"text":"◀️ Инструменты","callback_data":"tools_menu"}]]}')"
+  local CHAT="$1" OUT
+  progress_page "$CHAT" "Проверка failover" "<p>Проверяю серверы из подписки, резервный первым.</p>"
+  OUT=$(/opt/bin/kox switch-auto 2>&1 | tail -15)
+  update_page "$CHAT" servers "Проверка failover" "$(pre_html "$OUT")" "$(back_row failover_settings)"
 }
 
 h_update_sub() {
-  local CHAT="$1"
-  send_typing "$CHAT"
-  OUT=$(/opt/bin/kox update-sub 2>&1 | sed 's/\x1B\[[0-9;]*m//g' | tail -10)
-  update_menu "$CHAT" "🔄 <b>Обновление подписки</b>
-
-<pre>$(printf '%s' "$OUT")</pre>" \
-    "$(printf '{"inline_keyboard":[[{"text":"◀️ Инструменты","callback_data":"tools_menu"}]]}')"
+  local CHAT="$1" OUT
+  progress_page "$CHAT" "Подписка" "<p>Обновляю подписку…</p>"
+  OUT=$(/opt/bin/kox update-sub 2>&1 | tail -10)
+  update_page "$CHAT" servers "Подписка" "$(pre_html "$OUT")" "$(back_row servers_menu)"
 }
 
 h_watchdog_log() {
-  local CHAT="$1"
-  local WDLOG="/opt/var/log/kox-watchdog.log"
-  local TAIL
-  TAIL=$(tail -25 "$WDLOG" 2>/dev/null || echo "(лог пуст)")
-  update_menu "$CHAT" "🐕 <b>Watchdog log</b> (последние 25 строк)
-
-<pre>$(printf '%s' "$TAIL" | sed 's/&/\&amp;/g; s/</\&lt;/g')</pre>" \
-    "$(printf '{"inline_keyboard":[[{"text":"◀️ Инструменты","callback_data":"tools_menu"}]]}')"
+  local CHAT="$1" TAIL
+  TAIL=$(tail -25 /opt/var/log/kox-watchdog.log 2>/dev/null)
+  update_page "$CHAT" more "Журнал watchdog" "$(pre_html "${TAIL:-Журнал пуст}")" "$(back_row diag)"
 }
 
 h_restore_list() {
-  local CHAT="$1"
-  local BDIR="/opt/etc/xray/backups"
+  local CHAT="$1" BDIR="/opt/etc/xray/backups" ROWS="" IDX=0 F LABEL
   printf '' > /tmp/kox-restore-list.txt
   ls -t "$BDIR"/config_*.json 2>/dev/null | head -5 | while IFS= read -r F; do
     [ -n "$F" ] && printf '%s\n' "$F" >> /tmp/kox-restore-list.txt
   done
   if [ ! -s /tmp/kox-restore-list.txt ]; then
-    update_menu "$CHAT" "📂 <b>Бэкапы не найдены</b>
-
-Сначала создайте: 💾 Бэкап" \
-      "$(printf '{"inline_keyboard":[[{"text":"◀️ Бэкапы","callback_data":"backup_menu"}]]}')"
+    note_set "Бэкапов пока нет"
+    h_backup_menu "$CHAT"
     return
   fi
-  local ROWS="" IDX=0
   while IFS= read -r F; do
-    local LABEL
-    LABEL=$(basename "$F" .json | sed 's/config_//')
-    ROWS="${ROWS},[{\"text\":\"📂 ${LABEL}\",\"callback_data\":\"restore_${IDX}\"}]"
+    LABEL=$(basename "$F" .json | sed 's/config_//; s/^\(....\)\(..\)\(..\)_\(..\)\(..\).*/\3.\2.\1 \4:\5/')
+    ROWS="${ROWS}$(row "$(btn "restore_${IDX}" "$LABEL")")
+"
     IDX=$((IDX+1))
   done < /tmp/kox-restore-list.txt
-  KBD="{\"inline_keyboard\":[${ROWS#,},[{\"text\":\"◀️ Бэкапы\",\"callback_data\":\"backup_menu\"}]]}"
-  update_menu "$CHAT" "📂 <b>Восстановить конфиг из бэкапа</b>
-
-Выберите файл (после восстановления Xray перезапустится):" "$KBD"
+  update_page "$CHAT" more "Восстановить бэкап" "<p>Выберите копию. Xray перезапустится с ней.</p>" \
+    "${ROWS}$(back_row backup_menu)"
 }
 
 h_do_restore() {
-  local CHAT="$1" IDX="$2"
-  local F
+  local CHAT="$1" IDX="$2" F OUT
   F=$(sed -n "$((IDX+1))p" /tmp/kox-restore-list.txt 2>/dev/null)
-  [ -z "$F" ] && { update_menu "$CHAT" "❌ Бэкап не найден" "$(back_keyboard)"; return; }
-  OUT=$(/opt/bin/kox restore "$F" 2>&1 | sed 's/\x1B\[[0-9;]*m//g' | tail -8)
+  if [ -z "$F" ]; then
+    note_set "Бэкап не найден, откройте список заново"
+    h_backup_menu "$CHAT"
+    return
+  fi
+  OUT=$(/opt/bin/kox restore "$F" 2>&1 | tail -8)
   rm -f /tmp/kox-restore-list.txt
-  update_menu "$CHAT" "📂 <b>Конфиг восстановлен</b>
-
-<pre>$(printf '%s' "$OUT")</pre>" \
-    "$(printf '{"inline_keyboard":[[{"text":"◀️ Бэкапы","callback_data":"backup_menu"}]]}')"
-}
-
-tools_back_keyboard() {
-  printf '{"inline_keyboard":[[{"text":"◀️ Инструменты","callback_data":"tools_menu"}]]}'
+  update_page "$CHAT" more "Конфиг восстановлен" "$(pre_html "$OUT")" "$(back_row backup_menu)"
 }
 
 h_help() {
   local CHAT="$1"
-  update_page "$CHAT" "Помощь" "<table>
-<tr><td>Статус</td><td>туннель, Xray, сервер</td></tr>
-<tr><td>Серверы</td><td>смена, failover, подписка</td></tr>
-<tr><td>Домены</td><td>списки, категории, IP</td></tr>
-<tr><td>Инструменты</td><td>логи, бэкапы, NAT</td></tr>
-<tr><td>Настройки</td><td>основной и резервный сервер</td></tr>
+  update_page "$CHAT" more "Помощь" "<table>
+<tr><td>Обзор</td><td>туннель: включить, выключить, перезапустить</td></tr>
+<tr><td>Серверы</td><td>смена сервера, failover, подписка</td></tr>
+<tr><td>Домены</td><td>что идёт через туннель: домены, IP, категории</td></tr>
+<tr><td>Ещё</td><td>диагностика, бэкапы, настройки</td></tr>
 </table>
-<p>Команды: <code>/menu</code> <code>/update</code> <code>/sub</code> <code>/settings</code></p>
-<p>Если Xray не поднялся после смены сервера, возвращается предыдущий. Если Xray упал, watchdog снимает перехват и интернет остаётся.</p>
-<p><a href=\"https://t.me/PrivateProxyKox\">t.me/PrivateProxyKox</a></p>" "$(back_keyboard)"
+<p>Команды: <code>/menu</code> <code>/servers</code> <code>/status</code> <code>/add домен</code> <code>/check домен</code> <code>/sub ссылка</code> <code>/update</code></p>
+<p>Если после смены сервера туннель не заработал, бот сам вернёт прежний. Если Xray упал, watchdog снимает перехват, и интернет работает напрямую.</p>
+<p><a href=\"https://t.me/PrivateProxyKox\">t.me/PrivateProxyKox</a></p>" "$(back_row more_menu)"
 }
 
 # ── List update notification helpers ──────────────────────────────────────────
@@ -1548,47 +1268,39 @@ check_kox_update() {
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
   if [ "${KOX_AUTO_UPGRADE:-no}" = "yes" ]; then
     log "Auto-upgrading KOX to v${REMOTE_VER}..."
-    rich_notice "$ADMIN_ID" "🔄 <b>KOX Shield обновляется автоматически</b>
-
-Устанавливается версия: <b>v${REMOTE_VER}</b>
-Текущая: <code>v${KOX_VERSION}</code>
-
-Бот перезапустится через несколько секунд..."
+    rich_notice "$ADMIN_ID" "Обновляю KOX" \
+      "<p>Ставлю <b>v${REMOTE_VER}</b> вместо v${KOX_VERSION}. Бот перезапустится через несколько секунд.</p>"
     sleep 2
     /opt/bin/kox upgrade --force >/dev/null 2>&1 &
     return 0
   fi
 
-  MSG="🔔 <b>Обновление KOX Shield!</b>
+  BODY="<table>
+<tr><td>Сейчас</td><td>v${KOX_VERSION}</td></tr>
+<tr><td>Новая</td><td><b>v${REMOTE_VER}</b></td></tr>
+</table>"
+  [ -n "$CHANGELOG" ] && BODY="${BODY}
+$(changelog_html "$CHANGELOG")"
 
-Доступна версия: <b>v${REMOTE_VER}</b>
-Текущая: <code>v${KOX_VERSION}</code>"
-
-  [ -n "$CHANGELOG" ] && MSG="${MSG}
-
-📋 <b>Изменения v${LOCAL_VER} → v${REMOTE_VER}:</b>
-$(printf '%s\n' "$CHANGELOG" | awk '
-  /^## / { printf "\n• <b>v%s</b>\n", $2; next }
-  /^[[:space:]]*$/ { next }
-  { print "  " $0 }
-')"
-
-  MSG="${MSG}
-
-Обновить KOX Shield?"
-
-  KBD='{"inline_keyboard":[[
-    {"text":"✅ Обновить сейчас","callback_data":"kox_do_upgrade","style":"success"},
-    {"text":"⏰ Не напоминать сегодня","callback_data":"kox_snooze_upgrade_1"}
-  ],[
-    {"text":"📅 Не напоминать месяц","callback_data":"kox_snooze_upgrade_30"},
-    {"text":"🔕 Отключить","callback_data":"kox_upgrade_notify_off","style":"danger"}
-  ]]}'
-
-  rich_notice "$ADMIN_ID" "$MSG" "$KBD"
+  rich_notice "$ADMIN_ID" "Доступно обновление KOX" "$BODY" \
+    "$(row "$(btn kox_do_upgrade Обновить success)")
+$(row "$(btn kox_snooze_upgrade_1 Завтра)" "$(btn kox_snooze_upgrade_30 'Через месяц')")
+$(row "$(btn kox_upgrade_notify_off 'Не напоминать')")"
   printf '%s' "$REMOTE_VER" > "$KOX_VER_NOTIFIED_FILE"
   log "KOX upgrade notification sent for v${REMOTE_VER}"
 }
+
+# Изменения из CHANGELOG.md абзацами: версия, заголовок раздела, пункты.
+changelog_html() {
+  printf '%s\n' "$1" | _esc_stdin | sed 's/`\([^`]*\)`/<code>\1<\/code>/g' | awk '
+    /^## /  { printf "<p><b>v%s</b></p>\n", $2; next }
+    /^### / { sub(/^### */, ""); printf "<p><b>%s</b></p>\n", $0; next }
+    /^[ \t]*$/ { next }
+    { sub(/^[ \t]*-[ \t]*/, "• "); printf "<p>%s</p>\n", $0 }'
+}
+
+# Строки «  • <b>категория</b>: +домены» абзацами.
+lines_html() { printf '%s\n' "$1" | sed 's/^[ \t]*//; /^$/d; s/.*/<p>&<\/p>/'; }
 
 _lists_compute_diff() {
   # Compare loaded categories: find added AND removed domains
@@ -1615,29 +1327,6 @@ _lists_compute_diff() {
       grep -qxF "$LINE" "$NEW_FILE" 2>/dev/null || printf 'REM:%s:%s\n' "$S" "$LINE"
     done < "$LOCAL_FILE"
   done
-}
-
-_diff_to_msg() {
-  # Takes diff lines, formats into human-readable message
-  # $1 = prefix to use (e.g. "added" or "removed")
-  DIFF="$1"; TYPE="$2"; ICON="$3"
-  printf '%s' "$DIFF" | grep "^${TYPE}:" | \
-    awk -F: -v icon="$ICON" '
-      {cat=$2; dom=$3}
-      cat != prev { if(prev!="") printf "\n"; printf "  %s <b>%s</b>: ", icon, cat; prev=cat }
-      { printf dom", " }
-      END { if(prev!="") printf "\n" }
-    ' | sed 's/, *$//'
-}
-
-_lists_get_new_domains() {
-  _lists_compute_diff | grep '^ADD:' | \
-    awk -F: '{cat=$2; dom=$3; line[cat]=line[cat] dom", "} END{for(c in line){s=line[c]; sub(/, $/,"",s); print "  • <b>"c"</b>: +"s}}'
-}
-
-_lists_get_removed_domains() {
-  _lists_compute_diff | grep '^REM:' | \
-    awk -F: '{cat=$2; dom=$3; line[cat]=line[cat] dom", "} END{for(c in line){s=line[c]; sub(/, $/,"",s); print "  • <b>"c"</b>: -"s}}'
 }
 
 check_lists_update() {
@@ -1679,75 +1368,52 @@ check_lists_update() {
       done
     fi
     printf '%s\n' "$REMOTE_VER" > "${KOX_LISTS_DIR}/LISTS_VERSION"
-    MSG="✅ <b>Списки доменов обновлены автоматически!</b>
-
-Версия: <code>v${REMOTE_VER}</code>"
-    [ -n "$NEW_DOMAINS" ] && MSG="${MSG}
-
-➕ <b>Добавлено в туннель:</b>
-${NEW_DOMAINS}"
-    [ -n "$REM_DOMAINS" ] && MSG="${MSG}
-
-➖ <b>Удалено из туннелей:</b>
-${REM_DOMAINS}"
-    MSG="${MSG}
-
-Применить изменения на Xray?"
-    KBD='{"inline_keyboard":[[{"text":"⚡ Применить сейчас","callback_data":"lists_apply_xray","style":"success"}]]}'
-    rich_notice "$ADMIN_ID" "$MSG" "$KBD"
+    BODY="<p>Версия <b>v${REMOTE_VER}</b>.</p>"
+    [ -n "$NEW_DOMAINS" ] && BODY="${BODY}
+<p><b>Добавлено</b></p>
+$(lines_html "$NEW_DOMAINS")"
+    [ -n "$REM_DOMAINS" ] && BODY="${BODY}
+<p><b>Удалено</b></p>
+$(lines_html "$REM_DOMAINS")"
+    rich_notice "$ADMIN_ID" "Списки доменов обновлены" "${BODY}
+<p>Применить изменения в Xray?</p>" "$(row "$(btn lists_apply_xray Применить success)")"
     return 0
   fi
 
   lists_notify_allowed || return 0
 
-  HAS_DIFF=0
-  [ -n "$NEW_DOMAINS" ] && HAS_DIFF=1
-  [ -n "$REM_DOMAINS" ] && HAS_DIFF=1
-
-  MSG="🔔 <b>Обновление списков доменов!</b>
-
-Версия: <code>v${REMOTE_VER}</code> (текущая: <code>${LOCAL_VER:-нет}</code>)"
-
-  if [ "$HAS_DIFF" -eq 1 ]; then
-    [ -n "$NEW_DOMAINS" ] && MSG="${MSG}
-
-➕ <b>Добавляются домены:</b>
-${NEW_DOMAINS}"
-    [ -n "$REM_DOMAINS" ] && MSG="${MSG}
-
-➖ <b>Удаляются домены:</b>
-${REM_DOMAINS}
-
-Применить эти изменения у вас тоже?"
+  BODY="<table>
+<tr><td>Сейчас</td><td>$(_rich_esc "${LOCAL_VER:-нет}")</td></tr>
+<tr><td>Новая</td><td><b>v${REMOTE_VER}</b></td></tr>
+</table>"
+  if [ -n "$NEW_DOMAINS" ] || [ -n "$REM_DOMAINS" ]; then
+    [ -n "$NEW_DOMAINS" ] && BODY="${BODY}
+<p><b>Добавятся</b></p>
+$(lines_html "$NEW_DOMAINS")"
+    [ -n "$REM_DOMAINS" ] && BODY="${BODY}
+<p><b>Уберутся</b></p>
+$(lines_html "$REM_DOMAINS")"
   elif [ -n "$LOADED" ]; then
-    MSG="${MSG}
-
-📂 Ваши категории: $(printf '%s' "$LOADED" | tr '\n' ' ')
-
-Обновить списки?"
-  else
-    MSG="${MSG}
-
-Обновить индекс категорий?"
+    BODY="${BODY}
+<p>Ваши категории: $(_rich_esc "$(printf '%s' "$LOADED" | tr '\n' ' ')")</p>"
   fi
 
-  KBD='{"inline_keyboard":[[
-    {"text":"✅ Применить изменения","callback_data":"lists_do_update","style":"success"},
-    {"text":"⏰ Не сегодня","callback_data":"lists_snooze_1"}
-  ],[
-    {"text":"📅 Не этот месяц","callback_data":"lists_snooze_30"},
-    {"text":"🔕 Отключить","callback_data":"lists_disable_notify","style":"danger"}
-  ]]}'
-
-  rich_notice "$ADMIN_ID" "$MSG" "$KBD"
+  rich_notice "$ADMIN_ID" "Обновление списков доменов" "$BODY" \
+    "$(row "$(btn lists_do_update Применить success)")
+$(row "$(btn lists_snooze_1 Завтра)" "$(btn lists_snooze_30 'Через месяц')")
+$(row "$(btn lists_disable_notify 'Не напоминать')")"
   log "Lists update notification sent for v${REMOTE_VER} (add=${NEW_DOMAINS:+yes} rem=${REM_DOMAINS:+yes})"
 }
 
 h_lists_update() {
-  local CHAT="$1"
-  send_typing "$CHAT"
+  local CHAT="$1" REMOTE_VER LOADED UPDATE_OUT
+  progress_page "$CHAT" "Списки доменов" "<p>Проверяю и загружаю обновления списков…</p>"
   REMOTE_VER=$(kox_fetch_list_text "LISTS_VERSION" 10 2>/dev/null | tr -d '[:space:]')
-  [ -z "$REMOTE_VER" ] && update_menu "$CHAT" "❌ Нет подключения к серверу списков" && return
+  if ! printf '%s' "$REMOTE_VER" | grep -qE '^[0-9][0-9.]*$'; then
+    note_set "Нет связи с сервером списков"
+    h_list_cats "$CHAT"
+    return
+  fi
 
   mkdir -p "$KOX_LISTS_DIR"
   kox_fetch_list_rel "categories.json" "${KOX_LISTS_DIR}/categories.json" 10
@@ -1755,40 +1421,29 @@ h_lists_update() {
   LOADED=$(cat "${KOX_LISTS_DIR}/kox-lists-loaded.conf" 2>/dev/null || echo "")
   if [ -z "$LOADED" ]; then
     printf '%s\n' "$REMOTE_VER" > "${KOX_LISTS_DIR}/LISTS_VERSION"
-    update_menu "$CHAT" "✅ <b>Индекс категорий обновлён</b>
-
-Версия: <code>v${REMOTE_VER}</code>
-Загруженных категорий нет — выберите нужные." \
-      '{"inline_keyboard":[[{"text":"📋 Загрузить категории","callback_data":"listcats","style":"primary"}]]}'
+    note_set "Индекс категорий обновлён до v${REMOTE_VER}. Загруженных категорий пока нет"
+    h_list_cats "$CHAT"
     return
   fi
 
   # Apply update: use kox list-update for proper add/remove
   /opt/bin/kox list-update >/tmp/kox-list-update-out 2>&1
   printf '%s\n' "$REMOTE_VER" > "${KOX_LISTS_DIR}/LISTS_VERSION"
-  UPDATE_OUT=$(cat /tmp/kox-list-update-out 2>/dev/null | \
-    sed 's/\x1b\[[0-9;]*m//g' | grep -E '✓|✗|Обновлено|Xray' | head -10)
+  UPDATE_OUT=$(sed 's/\x1b\[[0-9;]*m//g' /tmp/kox-list-update-out 2>/dev/null | \
+    grep -E '✓|✗|Обновлено|Xray' | head -10)
 
-  update_menu "$CHAT" "✅ <b>Списки обновлены до v${REMOTE_VER}</b>
-
-${UPDATE_OUT}
-
-Изменения применены к Xray."
+  update_page "$CHAT" domains "Списки обновлены" "<p>Версия <b>v${REMOTE_VER}</b>, изменения применены к Xray.</p>
+$(pre_html "${UPDATE_OUT:-без изменений}")" "$(back_row listcats)"
 }
 
 h_kox_do_upgrade() {
-  local CHAT="$1"
-
-  # Dismiss callback spinner immediately
-  [ -n "$CB_ID" ] && api_call "answerCallbackQuery" \
-    "{\"callback_query_id\":\"${CB_ID}\",\"text\":\"Проверяю версию...\"}" >/dev/null 2>&1
+  local CHAT="$1" UPGRADE_LOCK="/tmp/kox-upgrading" _ver_tmp REMOTE_VER CUR_INT REM_INT UPGRADE_RC
+  cb_toast "Проверяю версию…"
 
   # Prevent double-upgrade via lock file
-  UPGRADE_LOCK="/tmp/kox-upgrading"
   if [ -f "$UPGRADE_LOCK" ]; then
-    update_menu "$CHAT" "⏳ <b>Обновление уже выполняется...</b>
-
-Подождите, бот скоро перезапустится."
+    note_set "Обновление уже идёт, бот скоро перезапустится"
+    h_settings "$CHAT"
     return
   fi
 
@@ -1799,29 +1454,26 @@ h_kox_do_upgrade() {
     REMOTE_VER=$(tr -d '[:space:]' < "$_ver_tmp")
   fi
   rm -f "$_ver_tmp"
-  [ -z "$REMOTE_VER" ] && update_menu "$CHAT" "❌ Нет подключения (GitHub / зеркало KOX)" && return
+  if ! printf '%s' "$REMOTE_VER" | grep -qE '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}'; then
+    note_set "Нет связи с GitHub и зеркалом KOX"
+    h_settings "$CHAT"
+    return
+  fi
 
   # CRITICAL: check if already up to date BEFORE doing anything
   # This handles replayed callbacks after bot restart
   CUR_INT=$(printf '%s' "$KOX_VERSION" | tr -d '.')
   REM_INT=$(printf '%s' "$REMOTE_VER" | tr -d '.')
   if [ "$REM_INT" -le "$CUR_INT" ] 2>/dev/null; then
-    update_menu "$CHAT" "✅ <b>KOX Shield уже актуален!</b>
-
-Версия: <code>v${KOX_VERSION}</code>
-Обновление не требуется." "$(main_keyboard)"
+    note_set "Установлена последняя версия v${KOX_VERSION}"
+    h_settings "$CHAT"
     return
   fi
 
-  # Set lock
   printf '%s' "$$" > "$UPGRADE_LOCK"
-
-  LOADED_CNT=$(cat "${KOX_LISTS_DIR}/kox-lists-loaded.conf" 2>/dev/null | grep -v '^$' | wc -l | tr -d ' ')
-
-  update_menu "$CHAT" "⏳ <b>Обновление KOX Shield v${KOX_VERSION} → v${REMOTE_VER}</b>
-
-Загружаю файлы с GitHub...
-Бот перезапустится через несколько секунд."
+  progress_page "$CHAT" "Обновление KOX" "<p>v${KOX_VERSION} → <b>v${REMOTE_VER}</b></p>
+<p>Загружаю файлы. Бот перезапустится сам и покажет пульт.</p>"
+  printf '%s' "$CHAT" > "$UPGRADE_PANEL_FILE"
 
   # Save current offset BEFORE triggering restart so callback isn't replayed
   printf '%s' "$((UPDATE_ID+1))" > "$OFFSET_FILE"
@@ -1829,151 +1481,107 @@ h_kox_do_upgrade() {
   # Run upgrade and redirect to log
   /opt/bin/kox upgrade --force >> /opt/var/log/kox-bot.log 2>&1
   UPGRADE_RC=$?
-  # Allow time for pkill to terminate this process during restart.
-  # If we're still alive after this, the upgrade did NOT call kill on us — meaning
-  # either the script failed early, or the new bot was already started normally
-  # (in which case our parent kox-cli already pkill'd us; we should never get here).
+  # Успешный kox upgrade убивает этот процесс и запускает новый бот.
+  # Дошли сюда — обновление остановилось раньше перезапуска.
   sleep 12
-
-  # If we reach here, the upgrade likely failed before reaching restart
-  rm -f "$UPGRADE_LOCK"
+  rm -f "$UPGRADE_LOCK" "$UPGRADE_PANEL_FILE"
   if [ "$UPGRADE_RC" -ne 0 ]; then
-    update_menu "$CHAT" "⚠️ <b>Обновление завершилось с ошибкой.</b>
-
-Проверьте лог: <code>tail -50 /opt/var/log/kox-bot.log</code>
-Или попробуйте вручную: <code>kox upgrade</code> в SSH.
-
-Текущая версия: <code>v${KOX_VERSION}</code>"
+    update_page "$CHAT" more "Обновление не удалось" "<p>Осталась версия v${KOX_VERSION}.</p>
+<p>Журнал: <code>tail -50 /opt/var/log/kox-bot.log</code>. Или по SSH: <code>kox upgrade</code>.</p>" "$(back_row settings)"
   fi
-  # If RC=0, the new bot is already running — silently exit
 }
 
 h_settings() {
-  local CHAT="$1"
-  update_page "$CHAT" "Настройки" "<table>
-<tr><td>Failover</td><td>основной и резервный сервер</td></tr>
-<tr><td>Расширенные</td><td>автообновление и уведомления</td></tr>
-</table>" \
-    '{"inline_keyboard":[
-      [{"text":"Failover","callback_data":"failover_settings","style":"primary"}],
-      [{"text":"Расширенные","callback_data":"settings_advanced"}],
-      [{"text":"Проверить legacy VPN","callback_data":"clean_legacy"}],
-      [{"text":"Главное меню","callback_data":"menu"}]
-    ]}'
-}
-
-h_settings_advanced() {
-  local CHAT="$1"
+  local CHAT="$1" U L NU NL
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-
-  AUTO_UPG="${KOX_AUTO_UPGRADE:-no}";   [ "$AUTO_UPG" = "yes" ] && ICON_UPG="✅ Вкл" || ICON_UPG="❌ Выкл"
-  AUTO_LST="${KOX_AUTO_LIST_UPDATE:-no}"; [ "$AUTO_LST" = "yes" ] && ICON_LST="✅ Вкл" || ICON_LST="❌ Выкл"
-  NTFY_UPG="${KOX_UPGRADE_NOTIFY:-yes}"; [ "$NTFY_UPG" = "yes" ] && ICON_NUPG="🔔 Вкл" || ICON_NUPG="🔕 Выкл"
-  NTFY_LST="${KOX_LIST_NOTIFY:-yes}";    [ "$NTFY_LST" = "yes" ] && ICON_NLST="🔔 Вкл" || ICON_NLST="🔕 Выкл"
-
-  MSG="Автообновление KOX: ${ICON_UPG}
-Автообновление списков: ${ICON_LST}
-Уведомления KOX: ${ICON_NUPG}
-Уведомления списков: ${ICON_NLST}"
-
-  KBD=$(jq -cn \
-    --arg iu "$ICON_UPG" --arg il "$ICON_LST" \
-    --arg inu "$ICON_NUPG" --arg inl "$ICON_NLST" \
-    '{"inline_keyboard":[
-      [{"text":("🔄 Автообн. KOX: "+$iu),"callback_data":"toggle_auto_upg"}],
-      [{"text":("📋 Автообн. списков: "+$il),"callback_data":"toggle_auto_lst"}],
-      [{"text":($inu+" уведомл. KOX"),"callback_data":"toggle_notify_upg"},
-       {"text":($inl+" уведомл. списков"),"callback_data":"toggle_notify_lst"}],
-      [{"text":"◀️ Назад","callback_data":"settings"}]
-    ]}')
-
-  update_page "$CHAT" "Расширенные" "<table>
-<tr><td>Автообновление KOX</td><td>${ICON_UPG}</td></tr>
-<tr><td>Автообновление списков</td><td>${ICON_LST}</td></tr>
-<tr><td>Уведомления KOX</td><td>${ICON_NUPG}</td></tr>
-<tr><td>Уведомления списков</td><td>${ICON_NLST}</td></tr>
-</table>" "$KBD"
+  [ "${KOX_AUTO_UPGRADE:-no}" = "yes" ] && U="вкл" || U="выкл"
+  [ "${KOX_AUTO_LIST_UPDATE:-no}" = "yes" ] && L="вкл" || L="выкл"
+  [ "${KOX_UPGRADE_NOTIFY:-yes}" = "yes" ] && NU="вкл" || NU="выкл"
+  [ "${KOX_LIST_NOTIFY:-yes}" = "yes" ] && NL="вкл" || NL="выкл"
+  update_page "$CHAT" more "Настройки" "<p>KOX Shield <b>v${KOX_VERSION}</b>. Нажмите на пункт, чтобы переключить.</p>" \
+    "$(row "$(btn toggle_auto_upg "Автообновление KOX: ${U}")")
+$(row "$(btn toggle_auto_lst "Автообновление списков: ${L}")")
+$(row "$(btn toggle_notify_upg "Уведомления об обновлениях: ${NU}")")
+$(row "$(btn toggle_notify_lst "Уведомления о списках: ${NL}")")
+$(row "$(btn kox_do_upgrade 'Проверить обновление' primary)")
+$(back_row more_menu)"
 }
 
 h_backup_menu() {
-  local CHAT="$1"
-  update_menu "$CHAT" "💾 <b>Бэкапы конфигурации</b>
-
-Сохраняют config.json и kox.conf перед экспериментами." \
-    '{"inline_keyboard":[
-      [{"text":"💾 Создать бэкап","callback_data":"do_backup"}],
-      [{"text":"📂 Восстановить","callback_data":"restore_list"}],
-      [{"text":"◀️ Инструменты","callback_data":"tools_menu"}]
-    ]}'
+  local CHAT="$1" N LAST
+  N=$(ls /opt/etc/xray/backups/config_*.json 2>/dev/null | wc -l | tr -d ' ')
+  LAST=$(ls -t /opt/etc/xray/backups/config_*.json 2>/dev/null | head -1 | \
+    sed 's/.*config_//; s/\.json$//; s/^\(....\)\(..\)\(..\)_\(..\)\(..\).*/\3.\2.\1 \4:\5/')
+  update_page "$CHAT" more "Бэкапы" "<table>
+<tr><td>Копий</td><td>${N:-0}</td></tr>
+<tr><td>Последняя</td><td>$(_rich_esc "${LAST:-—}")</td></tr>
+</table>
+<p>Копия config.json перед экспериментами. Лежат в <code>/opt/etc/xray/backups</code>.</p>" \
+    "$(row "$(btn do_backup Создать primary)" "$(btn restore_list Восстановить)")
+$(back_row more_menu)"
 }
 
 # ── VPN Failover Settings ──────────────────────────────────────────────
 h_failover_settings() {
-  local CHAT="$1"
+  local CHAT="$1" FMIN FLABEL RET CLR=""
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  FMIN="${KOX_FAILOVER_MINUTES:-10}"
+  case "$FMIN" in
+    0|999) FLABEL="выкл" ;;
+    *) FLABEL="${FMIN} мин" ;;
+  esac
+  [ "${KOX_AUTO_RETURN:-yes}" = "yes" ] && RET="вкл" || RET="выкл"
+  [ -n "${KOX_BACKUP_HOST:-}" ] && CLR=$(btn clear_backup 'Сбросить резервный' danger)
 
-  local PREF_REMARK="${KOX_PREFERRED_REMARK:-не задан}"
-  local PREF_HOST="${KOX_PREFERRED_HOST:-}"
-  local BACK_REMARK="${KOX_BACKUP_REMARK:-не задан}"
-  local BACK_HOST="${KOX_BACKUP_HOST:-}"
-  local FMIN="${KOX_FAILOVER_MINUTES:-10}"
-  local AUTORET="${KOX_AUTO_RETURN:-yes}"
-  [ "$AUTORET" = "yes" ] && ICON_RET="✅ Вкл" || ICON_RET="❌ Выкл"
-
-  KBD=$(jq -cn \
-    --arg ir "$ICON_RET" --arg fm "$FMIN" \
-    '{"inline_keyboard":[
-      [{"text":"Выбрать основной","callback_data":"pref_pick_list","style":"primary"}],
-      [{"text":"Выбрать резервный","callback_data":"backup_pick_list"}],
-      [{"text":"Сбросить резервный","callback_data":"clear_backup","style":"danger"}],
-      [{"text":"Тест auto-failover","callback_data":"confirm_switch_auto"}],
-      [{"text":("Задержка: "+$fm+" мин"),"callback_data":"failover_time_menu"}],
-      [{"text":("Автовозврат: "+$ir),"callback_data":"toggle_auto_return"}],
-      [{"text":"Назад","callback_data":"settings"}]
-    ]}')
-
-  update_page "$CHAT" "Failover" "<table>
+  update_page "$CHAT" servers "Failover" "<table>
 <tr><td>Сейчас</td><td>$(_rich_esc "$(bot_current_server_label)")</td></tr>
-<tr><td>Основной</td><td>$(_rich_esc "$PREF_REMARK")</td></tr>
-<tr><td>Резервный</td><td>$(_rich_esc "$BACK_REMARK")</td></tr>
-<tr><td>Задержка</td><td>${FMIN} мин</td></tr>
-<tr><td>Автовозврат</td><td>${ICON_RET}</td></tr>
+<tr><td>Основной</td><td>$(_rich_esc "${KOX_PREFERRED_REMARK:-не задан}")</td></tr>
+<tr><td>Резервный</td><td>$(_rich_esc "${KOX_BACKUP_REMARK:-не задан}")</td></tr>
+<tr><td>Задержка</td><td>${FLABEL}</td></tr>
+<tr><td>Автовозврат</td><td>${RET}</td></tr>
 </table>
-<p>Если основной молчит дольше задержки, трафик уходит на резервный.</p>" "$KBD"
+<p>Если связи нет дольше задержки, KOX переходит на резервный сервер. Автовозврат вернёт основной, когда он снова заработает.</p>" \
+    "$(row "$(btn pref_pick_list Основной)" "$(btn backup_pick_list Резервный)")
+$(row "$(btn failover_time_menu "Задержка: ${FLABEL}")" "$(btn toggle_auto_return "Автовозврат: ${RET}")")
+$(row "$(btn confirm_switch_auto 'Проверить сейчас')" "$CLR")
+$(back_row servers_menu)"
 }
 
 h_failover_pick_list() {
-  local CHAT="$1" MODE="$2"
-  local TMP CB_PREFIX TITLE DESC MARK_SEL
+  local CHAT="$1" MODE="$2" TMP CB_PREFIX TITLE DESC MARK_SEL SUB_URL RAW DECODED ROWS=""
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
   case "$MODE" in
     backup)
       TMP="/tmp/kox-backup-servers.txt"
       CB_PREFIX="set_backup_"
-      TITLE="🛡 <b>Выберите резервный сервер</b>"
-      DESC="При сбое VPN watchdog и auto-failover переключатся <b>сначала</b> на этот сервер."
+      TITLE="Резервный сервер"
+      DESC="На него KOX переключится первым, если основной не отвечает."
       MARK_SEL="${KOX_BACKUP_HOST:-}"
       ;;
     *)
       TMP="/tmp/kox-pref-servers.txt"
       CB_PREFIX="set_pref_"
-      TITLE="⭐ <b>Выберите основной сервер</b>"
-      DESC="Это сервер, на который бот вернётся автоматически после восстановления связи."
+      TITLE="Основной сервер"
+      DESC="На него KOX возвращается, когда связь восстановится."
       MARK_SEL="${KOX_PREFERRED_HOST:-}"
       MODE="pref"
       ;;
   esac
 
-  local SUB_URL="${KOX_SUB_URL:-}"
-  [ -z "$SUB_URL" ] && {
-    update_menu "$CHAT" "❌ URL подписки не задан. Используйте /sub URL" "$(back_keyboard)"
+  SUB_URL="${KOX_SUB_URL:-}"
+  if [ -z "$SUB_URL" ]; then
+    note_set "Подписка не задана: отправьте /sub и ссылку"
+    h_failover_settings "$CHAT"
     return
-  }
-  update_menu "$CHAT" "⏳ <b>Загружаю список серверов...</b>"
+  fi
+  progress_page "$CHAT" "$TITLE" "<p>Загружаю список серверов…</p>"
 
-  local RAW DECODED
   RAW=$(tg_curl -fsSL --max-time 15 "$SUB_URL" 2>/dev/null)
-  [ -z "$RAW" ] && { update_menu "$CHAT" "❌ Не удалось получить подписку" "$(back_keyboard)"; return; }
+  if [ -z "$RAW" ]; then
+    note_set "Не удалось скачать подписку"
+    h_failover_settings "$CHAT"
+    return
+  fi
   DECODED=$(printf '%s' "$RAW" | base64 -d 2>/dev/null || printf '%s' "$RAW")
 
   printf '' > "$TMP"
@@ -1987,61 +1595,49 @@ h_failover_pick_list() {
     IDX=$((IDX+1))
   done
 
-  [ ! -s "$TMP" ] && { update_menu "$CHAT" "❌ Серверы не найдены" "$(back_keyboard)"; return; }
+  if [ ! -s "$TMP" ]; then
+    note_set "В подписке нет серверов"
+    h_failover_settings "$CHAT"
+    return
+  fi
 
-  local ROWS=""
   while IFS='	' read -r IDX HOST PORT ENC_REMARK; do
-    local REMARK MARK
+    local REMARK ST=""
     REMARK=$(urldecode "$ENC_REMARK")
     [ -z "$REMARK" ] && REMARK="$HOST"
-    [ "$HOST" = "$MARK_SEL" ] && MARK="✓ " || MARK=""
-    ROWS="${ROWS},[{\"text\":\"${MARK}${REMARK}\",\"callback_data\":\"${CB_PREFIX}${IDX}\"}]"
+    [ "$HOST" = "$MARK_SEL" ] && ST=success
+    ROWS="${ROWS}$(row "$(btn "${CB_PREFIX}${IDX}" "$REMARK" "$ST")")
+"
   done < "$TMP"
 
-  KBD="{\"inline_keyboard\":[${ROWS#,},[{\"text\":\"◀️ Назад\",\"callback_data\":\"failover_settings\"}]]}"
-  update_menu "$CHAT" "${TITLE}
-
-${DESC}" "$KBD"
-}
-
-h_pref_pick_list() {
-  h_failover_pick_list "$1" pref
-}
-
-h_backup_pick_list() {
-  h_failover_pick_list "$1" backup
-}
-
-h_set_preferred() {
-  h_set_failover_server "$1" "$2" pref
-}
-
-h_set_backup() {
-  h_set_failover_server "$1" "$2" backup
+  update_page "$CHAT" servers "$TITLE" "<p>${DESC} Зелёный — выбран сейчас.</p>" \
+    "${ROWS}$(back_row failover_settings)"
 }
 
 h_set_failover_server() {
   local CHAT="$1" IDX="$2" MODE="$3"
-  local TMP KEY_HOST KEY_PORT KEY_REMARK ICON OK_TITLE
+  local TMP KEY_HOST KEY_PORT KEY_REMARK WHAT SRV_LINE HOST PORT ENC_REMARK REMARK
   case "$MODE" in
     backup)
       TMP="/tmp/kox-backup-servers.txt"
       KEY_HOST="KOX_BACKUP_HOST"; KEY_PORT="KOX_BACKUP_PORT"; KEY_REMARK="KOX_BACKUP_REMARK"
-      ICON="🛡"; OK_TITLE="Резервный сервер установлен!"
+      WHAT="Резервный"
       ;;
     *)
       TMP="/tmp/kox-pref-servers.txt"
       KEY_HOST="KOX_PREFERRED_HOST"; KEY_PORT="KOX_PREFERRED_PORT"; KEY_REMARK="KOX_PREFERRED_REMARK"
-      ICON="⭐"; OK_TITLE="Основной сервер установлен!"
+      WHAT="Основной"
       MODE="pref"
       ;;
   esac
 
   [ ! -f "$TMP" ] && { h_failover_pick_list "$CHAT" "$MODE"; return; }
-  local SRV_LINE
   SRV_LINE=$(grep "^${IDX}	" "$TMP" | head -1)
-  [ -z "$SRV_LINE" ] && { update_menu "$CHAT" "❌ Сервер не найден" "$(back_keyboard)"; return; }
-  local HOST ENC_REMARK REMARK PORT
+  if [ -z "$SRV_LINE" ]; then
+    note_set "Сервер не найден, откройте список заново"
+    h_failover_settings "$CHAT"
+    return
+  fi
   HOST=$(printf '%s' "$SRV_LINE" | cut -f2)
   PORT=$(printf '%s' "$SRV_LINE" | cut -f3)
   ENC_REMARK=$(printf '%s' "$SRV_LINE" | cut -f4)
@@ -2050,17 +1646,13 @@ h_set_failover_server() {
 
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
   if [ "$MODE" = "backup" ] && [ -n "${KOX_PREFERRED_HOST:-}" ] && [ "$HOST" = "$KOX_PREFERRED_HOST" ]; then
-    update_menu "$CHAT" "⚠️ Резервный сервер не может совпадать с основным.
-
-Выберите другой сервер." \
-      "$(printf '{"inline_keyboard":[[{"text":"◀️ Назад","callback_data":"backup_pick_list"}]]}')"
+    note_set "Резервный не может совпадать с основным"
+    h_failover_settings "$CHAT"
     return
   fi
   if [ "$MODE" = "pref" ] && [ -n "${KOX_BACKUP_HOST:-}" ] && [ "$HOST" = "$KOX_BACKUP_HOST" ]; then
-    update_menu "$CHAT" "⚠️ Основной сервер не может совпадать с резервным.
-
-Выберите другой сервер." \
-      "$(printf '{"inline_keyboard":[[{"text":"◀️ Назад","callback_data":"pref_pick_list"}]]}')"
+    note_set "Основной не может совпадать с резервным"
+    h_failover_settings "$CHAT"
     return
   fi
 
@@ -2068,12 +1660,8 @@ h_set_failover_server() {
   conf_set "$KEY_PORT"   "${PORT:-443}"
   conf_set "$KEY_REMARK" "$REMARK"
   rm -f "$TMP"
-
-  update_menu "$CHAT" "${ICON} <b>${OK_TITLE}</b>
-
-<b>${REMARK}</b>
-<code>${HOST}</code>" \
-    "$(printf '{"inline_keyboard":[[{"text":"◀️ Настройки failover","callback_data":"failover_settings"}]]}')"
+  note_set "${WHAT} сервер: ${REMARK}"
+  h_failover_settings "$CHAT"
 }
 
 h_clear_backup() {
@@ -2081,59 +1669,56 @@ h_clear_backup() {
   conf_set KOX_BACKUP_HOST ""
   conf_set KOX_BACKUP_PORT ""
   conf_set KOX_BACKUP_REMARK ""
-  answer_cb "$CB_ID" "Резервный сброшен"
+  cb_toast "Резервный сброшен"
+  note_set "Резервный сервер сброшен"
   h_failover_settings "$CHAT"
 }
 
 h_failover_time_menu() {
-  local CHAT="$1"
+  local CHAT="$1" CUR R="" ROWS="" n=0 m st
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-  local CUR="${KOX_FAILOVER_MINUTES:-10}"
-  KBD=$(jq -cn --arg c "$CUR" '{"inline_keyboard":[
-    [{"text":"1 мин","callback_data":"set_ft_1"},
-     {"text":"2 мин","callback_data":"set_ft_2"},
-     {"text":"3 мин","callback_data":"set_ft_3"}],
-    [{"text":"5 мин","callback_data":"set_ft_5"},
-     {"text":"10 мин","callback_data":"set_ft_10"},
-     {"text":"15 мин","callback_data":"set_ft_15"}],
-    [{"text":"20 мин","callback_data":"set_ft_20"},
-     {"text":"30 мин","callback_data":"set_ft_30"},
-     {"text":"60 мин","callback_data":"set_ft_60"}],
-    [{"text":"◀️ Назад","callback_data":"failover_settings"}]
-  ]}')
-  update_menu "$CHAT" "⏱ <b>Задержка переключения на резервный сервер</b>
-
-Текущее значение: <b>${CUR} мин</b>
-
-Через сколько минут без VPN-туннеля автоматически переключиться на другой сервер?
-
-<i>Рекомендуем 5–10 мин. При 1–2 мин возможны ложные срабатывания.</i>" "$KBD"
+  CUR="${KOX_FAILOVER_MINUTES:-10}"
+  for m in 1 2 3 5 10 15 20 30 60; do
+    st=""
+    [ "$m" = "$CUR" ] && st=primary
+    R="${R}$(btn "set_ft_${m}" "${m} мин" "$st")"
+    n=$((n+1))
+    if [ "$n" -eq 3 ]; then
+      ROWS="${ROWS}$(row "$R")
+"
+      R=""; n=0
+    fi
+  done
+  update_page "$CHAT" servers "Задержка failover" "<p>Сколько минут ждать без связи, прежде чем перейти на резервный сервер.</p>
+<p><i>Рекомендуем 5–10 минут: при 1–2 бывают ложные срабатывания.</i></p>" \
+    "${ROWS}$(back_row failover_settings)"
 }
 
 h_set_failover_time() {
   local CHAT="$1" MINS="$2"
+  case "$MINS" in ''|*[!0-9]*) h_failover_settings "$CHAT"; return ;; esac
   conf_set KOX_FAILOVER_MINUTES "$MINS"
-  answer_cb "$CB_ID" "Задержка: ${MINS} мин ✅"
+  cb_toast "Задержка: ${MINS} мин"
+  note_set "Задержка failover: ${MINS} мин"
   h_failover_settings "$CHAT"
 }
 
 h_toggle_auto_return() {
   local CHAT="$1"
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-  local CUR="${KOX_AUTO_RETURN:-yes}"
-  if [ "$CUR" = "yes" ]; then
+  if [ "${KOX_AUTO_RETURN:-yes}" = "yes" ]; then
     conf_set KOX_AUTO_RETURN "no"
-    answer_cb "$CB_ID" "Автовозврат выключен"
+    cb_toast "Автовозврат выключен"
   else
     conf_set KOX_AUTO_RETURN "yes"
-    answer_cb "$CB_ID" "Автовозврат включён ✅"
+    cb_toast "Автовозврат включён"
   fi
   h_failover_settings "$CHAT"
 }
 
 h_clean_legacy() {
   local CHAT="$1"
-  answer_cb "$CB_ID" "Сканирую роутер..."
+  cb_toast "Проверяю роутер…"
   send_typing "$CHAT"
 
   # Run detection
@@ -2155,56 +1740,48 @@ h_clean_legacy() {
     ')
   fi
 
-  FOUND_ANY=false
   REPORT=""
-  $FOUND_KVAS  && FOUND_ANY=true && REPORT="${REPORT}❌ Kvass (KVAS)\n"
-  $FOUND_SS    && FOUND_ANY=true && REPORT="${REPORT}❌ Shadowsocks (ss-redir)\n"
-  $FOUND_HABR  && FOUND_ANY=true && REPORT="${REPORT}❌ Habr SS: ipset/1082/DNS DNAT\n"
-  $FOUND_SB    && FOUND_ANY=true && REPORT="${REPORT}❌ sing-box\n"
-  $FOUND_IPT   && FOUND_ANY=true && REPORT="${REPORT}❌ Старые iptables (unblock/1082)\n"
-  [ -n "$SOCKS_IFACES" ] && FOUND_ANY=true && REPORT="${REPORT}❌ SOCKS-интерфейсы Keenetic: $(printf '%s' "$SOCKS_IFACES" | tr '\n' ' ')\n"
+  $FOUND_KVAS && REPORT="${REPORT}<p>• Kvass (KVAS)</p>"
+  $FOUND_SS   && REPORT="${REPORT}<p>• Shadowsocks (ss-redir)</p>"
+  $FOUND_HABR && REPORT="${REPORT}<p>• Shadowsocks по инструкции с Хабра: ipset, порт 1082, DNS DNAT</p>"
+  $FOUND_SB   && REPORT="${REPORT}<p>• sing-box</p>"
+  $FOUND_IPT  && REPORT="${REPORT}<p>• Старые правила iptables (unblock, 1082)</p>"
+  [ -n "$SOCKS_IFACES" ] && REPORT="${REPORT}<p>• SOCKS-интерфейсы Keenetic: $(_rich_esc "$(printf '%s' "$SOCKS_IFACES" | tr '\n' ' ')")</p>"
 
-  if ! $FOUND_ANY; then
-    update_menu "$CHAT" "✅ <b>Роутер чистый!</b>
-
-Устаревших VPN-решений (Kvass, Shadowsocks, SOCKS) не найдено."
+  if [ -z "$REPORT" ]; then
+    note_set "Старых VPN-решений не найдено, роутер чистый"
+    h_diag "$CHAT"
     return
   fi
 
-  KBD='{"inline_keyboard":[[
-    {"text":"🗑 Удалить всё найденное","callback_data":"clean_legacy_confirm"},
-    {"text":"❌ Отмена","callback_data":"settings"}
-  ]]}'
-
-  update_menu "$CHAT" "🔍 <b>Найдено устаревшее ПО:</b>
-
-$(printf '%b' "$REPORT")
-Удалить всё и очистить правила?" "$KBD"
+  update_page "$CHAT" more "Старые VPN" "<p>На роутере нашлось:</p>
+${REPORT}
+<p>Удалить всё найденное и очистить правила?</p>" \
+    "$(row "$(btn clean_legacy_confirm 'Удалить всё' danger)" "$(btn diag Отмена)")"
 }
 
 h_clean_legacy_confirm() {
-  local CHAT="$1"
-  answer_cb "$CB_ID" "Удаляю..."
-  update_menu "$CHAT" "⏳ <b>Выполняю очистку...</b>"
-
-  OUT=$(/opt/bin/kox clean-legacy --force 2>&1 | tail -20)
-
-  update_menu "$CHAT" "✅ <b>Очистка завершена!</b>
-
-<pre>$(printf '%s' "$OUT" | sed 's/\x1B\[[0-9;]*m//g' | tail -10)</pre>
-
-Рекомендуется перезагрузить роутер."
+  local CHAT="$1" OUT
+  cb_toast "Удаляю…"
+  progress_page "$CHAT" "Очистка" "<p>Удаляю старые VPN-решения и их правила…</p>"
+  OUT=$(/opt/bin/kox clean-legacy --force 2>&1 | tail -10)
+  update_page "$CHAT" more "Очистка завершена" "$(pre_html "$OUT")
+<p>Рекомендуется перезагрузить роутер.</p>" "$(back_row diag)"
 }
 
 h_list_cats() {
-  local CHAT="$1"
+  local CHAT="$1" CATS_FILE LOADED CATS_TEXT
   send_typing "$CHAT"
   CATS_FILE="${KOX_LISTS_DIR}/categories.json"
   if [ ! -f "$CATS_FILE" ]; then
     mkdir -p "$KOX_LISTS_DIR"
     kox_fetch_list_rel "categories.json" "$CATS_FILE" 10
   fi
-  [ ! -f "$CATS_FILE" ] && update_menu "$CHAT" "❌ Не удалось загрузить список категорий" && return
+  if [ ! -f "$CATS_FILE" ]; then
+    note_set "Не удалось загрузить список категорий"
+    h_domains_menu "$CHAT"
+    return
+  fi
 
   LOADED=$(cat "${KOX_LISTS_DIR}/kox-lists-loaded.conf" 2>/dev/null || echo "")
   CATS_TEXT=$(jq -r '.categories[] | "\(.emoji) \(.name) (\(.total)) — \(.slug)"' "$CATS_FILE" 2>/dev/null | \
@@ -2217,31 +1794,32 @@ h_list_cats() {
       fi
     done)
 
-  CATS_TEXT=$(printf '%s' "$CATS_TEXT" | sed 's/&/\&amp;/g; s/</\&lt;/g')
-  update_page "$CHAT" "Категории" "<p>✓ уже стоит на роутере</p>
-<pre>${CATS_TEXT}</pre>" \
-    '{"inline_keyboard":[
-      [{"text":"Загрузить все","callback_data":"list_load_all","style":"success"}],
-      [{"text":"Домены","callback_data":"domains_menu"}]
-    ]}'
+  update_page "$CHAT" domains "Категории" "<p>Галочка — категория уже на роутере.</p>
+$(pre_html "$CATS_TEXT")" \
+    "$(row "$(btn list_load_all 'Загрузить все' success)" "$(btn listupdate 'Обновить списки')")
+$(back_row domains_menu)"
 }
 
 h_list_load_all() {
-  local CHAT="$1"
-  answer_cb "$CB_ID" "Загружаю списки..."
-  update_menu "$CHAT" "⏳ <b>Загружаю все категории...</b>
-
-Это может занять 1–2 минуты."
-  OUT=$(/opt/bin/kox list-load all 2>&1 | sed 's/\x1B\[[0-9;]*m//g' | tail -12)
-  update_menu "$CHAT" "✅ <b>Списки загружены</b>
-
-<pre>$(printf '%s' "$OUT")</pre>" \
-    "$(printf '{"inline_keyboard":[[{"text":"◀️ Домены","callback_data":"domains_menu"}]]}')"
+  local CHAT="$1" OUT
+  cb_toast "Загружаю списки…"
+  progress_page "$CHAT" "Категории" "<p>Загружаю все категории. Это 1–2 минуты.</p>"
+  OUT=$(/opt/bin/kox list-load all 2>&1 | tail -12)
+  update_page "$CHAT" domains "Списки загружены" "$(pre_html "$OUT")" "$(back_row listcats)"
 }
 
 # ── Main polling loop ─────────────────────────────────────────────────────────
 # Register bot commands on start (shows "/" menu in Telegram)
 setup_commands
+
+# После kox upgrade старый бот убит вместе с замком обновления. Пульт показывает новый бот.
+rm -f /tmp/kox-upgrading
+if [ -s "$UPGRADE_PANEL_FILE" ]; then
+  _up_chat=$(cat "$UPGRADE_PANEL_FILE")
+  rm -f "$UPGRADE_PANEL_FILE"
+  note_set "KOX обновлён до v${KOX_VERSION}"
+  h_home "$_up_chat"
+fi
 
 OFFSET=0
 [ -f "$OFFSET_FILE" ] && OFFSET=$(cat "$OFFSET_FILE" 2>/dev/null || echo 0)
@@ -2255,7 +1833,7 @@ while true; do
   fi
 
   RESPONSE=$(tg_curl -m 35 \
-    "${API}/getUpdates?offset=${OFFSET}&timeout=30&allowed_updates=%5B%22message%22%2C%22callback_query%22%2C%22widget_query%22%5D")
+    "${API}/getUpdates?offset=${OFFSET}&timeout=30&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D")
 
   # Check for KOX Shield and list updates (throttled internally)
   check_kox_update
@@ -2276,24 +1854,14 @@ while true; do
     UPDATE=$(echo "$RESPONSE" | jq ".result[$i]" 2>/dev/null)
     UPDATE_ID=$(echo "$UPDATE" | jq -r '.update_id')
 
-    IS_CB=0; IS_WQ=0; CB_ID=""; MSG_ID=""; USER_MSG_ID=""
-    if echo "$UPDATE" | jq -e '.widget_query' >/dev/null 2>&1; then
-      CB_ID=$(echo "$UPDATE"  | jq -r '.widget_query.id')
-      FROM_ID=$(echo "$UPDATE" | jq -r '.widget_query.from.id')
-      CHAT_ID=$(echo "$UPDATE" | jq -r '.widget_query.chat.id // ""')
-      MSG_ID=$(echo "$UPDATE" | jq -r '.widget_query.message_id // ""')
-      TEXT=$(echo "$UPDATE"   | jq -r '.widget_query.data // ""')
-      IS_WQ=1
-      [ -n "$MSG_ID" ] && widget_save "$MSG_ID"
-    elif echo "$UPDATE" | jq -e '.callback_query' >/dev/null 2>&1; then
+    IS_CB=0; CB_ID=""; CB_DONE=0; MSG_ID=""; USER_MSG_ID=""
+    if echo "$UPDATE" | jq -e '.callback_query' >/dev/null 2>&1; then
       CB_ID=$(echo "$UPDATE"   | jq -r '.callback_query.id')
       FROM_ID=$(echo "$UPDATE" | jq -r '.callback_query.from.id')
       CHAT_ID=$(echo "$UPDATE" | jq -r '.callback_query.message.chat.id')
-      MSG_ID=$(echo "$UPDATE"  | jq -r '.callback_query.message.message_id')
+      MSG_ID=$(echo "$UPDATE"  | jq -r '.callback_query.message.message_id // ""')
       TEXT=$(echo "$UPDATE"    | jq -r '.callback_query.data // ""')
       IS_CB=1
-      # Меняем то сообщение, по которому нажали, а не карточку выше по чату.
-      [ -n "$MSG_ID" ] && widget_save "$MSG_ID"
     elif echo "$UPDATE" | jq -e '.message' >/dev/null 2>&1; then
       FROM_ID=$(echo "$UPDATE"    | jq -r '.message.from.id')
       CHAT_ID=$(echo "$UPDATE"    | jq -r '.message.chat.id')
@@ -2307,366 +1875,237 @@ while true; do
 
     # ── No admin: respond to everyone with their ID ────────────────────
     if [ -z "$ADMIN_ID" ]; then
-      if [ "$IS_WQ" = "1" ]; then
-        api_call "answerWidgetQuery" "$(jq -cn --arg i "$CB_ID" '{widget_query_id:$i,data:"denied"}')" >/dev/null
-      fi
-      [ "$IS_CB" = "1" ] && answer_cb "$CB_ID" "Настройте администратора"
-      # Delete user message for clean chat
+      [ "$IS_CB" = "1" ] && answer_cb "$CB_ID" "Сначала назначьте администратора"
       [ -n "$USER_MSG_ID" ] && delete_msg "$CHAT_ID" "$USER_MSG_ID"
-      sticky_clear
-      update_menu "$CHAT_ID" "⚠️ <b>KOX Shield Bot не настроен</b>
-
-Ваш Telegram ID: <code>${FROM_ID}</code>
-
-Введите на роутере:
-<code>kox admin set ${FROM_ID}</code>
-
-После этого бот будет отвечать только вам." \
-        '{"inline_keyboard":[]}'
+      update_page "$CHAT_ID" none "KOX Shield не настроен" "<p>Ваш Telegram ID: <code>${FROM_ID}</code></p>
+<p>Выполните на роутере:</p>
+<pre>kox admin set ${FROM_ID}</pre>
+<p>После этого бот будет отвечать только вам.</p>"
       i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
     fi
 
     # ── Admin-only ────────────────────────────────────────────────────────
     if [ "$FROM_ID" != "$ADMIN_ID" ]; then
       log "Ignored non-admin $FROM_ID"
-      if [ "$IS_WQ" = "1" ]; then
-        api_call "answerWidgetQuery" "$(jq -cn --arg i "$CB_ID" '{widget_query_id:$i,data:"denied"}')" >/dev/null
-      fi
+      [ "$IS_CB" = "1" ] && answer_cb "$CB_ID" ""
       i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
     fi
 
-    # Виджету нужно ответить сразу, долгую работу делаем после.
-    if [ "$IS_WQ" = "1" ]; then
-      api_call "answerWidgetQuery" "$(jq -cn --arg i "$CB_ID" '{widget_query_id:$i,data:"ok"}')" >/dev/null
-      if [ "$TEXT" = "status" ] || [ "$TEXT" = "ping" ]; then
-        widget_refresh "$CHAT_ID"
-        i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
-      fi
-    fi
+    if [ "$IS_CB" = "1" ]; then
+      # Сообщение, по которому нажали, становится пультом. Прежний пульт убирается.
+      PREV_PANEL=$(panel_load)
+      [ -n "$PREV_PANEL" ] && [ -n "$MSG_ID" ] && [ "$PREV_PANEL" != "$MSG_ID" ] && \
+        delete_msg "$CHAT_ID" "$PREV_PANEL"
+      [ -n "$MSG_ID" ] && panel_save "$MSG_ID"
+      # Ушли с экрана ввода — бот больше не ждёт домен.
+      case "$TEXT" in prompt_*) ;; *) rm -f "$WAIT_FILE" ;; esac
+      # Нажатия с всплывающим текстом отвечают сами, остальным сразу убираем часики.
+      case "$TEXT" in
+        srv_already_active|kox_*|lists_snooze_*|lists_disable_notify|clear_backup|set_ft_*|toggle_*|clean_legacy*|list_load_all) ;;
+        *) cb_toast "" ;;
+      esac
+    else
+      [ -n "$USER_MSG_ID" ] && delete_msg "$CHAT_ID" "$USER_MSG_ID"
 
-    # ── ACK callback ──────────────────────────────────────────────────────
-    [ "$IS_CB" = "1" ] && answer_cb "$CB_ID" "⏳"
-
-    # ── Delete user text messages for clean chat ──────────────────────────
-    [ "$IS_CB" = "0" ] && [ -n "$USER_MSG_ID" ] && delete_msg "$CHAT_ID" "$USER_MSG_ID"
-
-    # ── Wait for domain/IP input ──────────────────────────────────────────
-    if [ "$IS_CB" = "0" ] && [ -f "$WAIT_FILE" ]; then
-      WAIT_DATA=$(cat "$WAIT_FILE")
-      WAIT_CMD=$(printf '%s' "$WAIT_DATA" | cut -d'|' -f1)
-      WAIT_CHAT=$(printf '%s' "$WAIT_DATA" | cut -d'|' -f2)
-      if [ "$CHAT_ID" = "$WAIT_CHAT" ] && [ -n "$TEXT" ] \
-          && ! printf '%s' "$TEXT" | grep -q '^/'; then
+      # ── Wait for domain/IP input ────────────────────────────────────────
+      if [ -f "$WAIT_FILE" ]; then
+        WAIT_DATA=$(cat "$WAIT_FILE")
+        WAIT_CMD=$(printf '%s' "$WAIT_DATA" | cut -d'|' -f1)
+        WAIT_CHAT=$(printf '%s' "$WAIT_DATA" | cut -d'|' -f2)
+        if [ "$CHAT_ID" = "$WAIT_CHAT" ] && [ -n "$TEXT" ] \
+            && ! printf '%s' "$TEXT" | grep -q '^/'; then
+          rm -f "$WAIT_FILE"
+          TEXT=$(printf '%s' "$TEXT" | tr -d ' \t\r' | tr 'A-Z' 'a-z')
+          case "$WAIT_CMD" in
+            add)    h_add_domain   "$CHAT_ID" "$TEXT" ;;
+            del)    h_del_domain   "$CHAT_ID" "$TEXT" ;;
+            check)  h_check_domain "$CHAT_ID" "$TEXT" ;;
+            add_ip) h_add_ip       "$CHAT_ID" "$TEXT" ;;
+            del_ip) h_del_ip       "$CHAT_ID" "$TEXT" ;;
+          esac
+          i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
+        fi
         rm -f "$WAIT_FILE"
-        case "$WAIT_CMD" in
-          add)    h_add_domain   "$CHAT_ID" "$TEXT" ;;
-          del)    h_del_domain   "$CHAT_ID" "$TEXT" ;;
-          check)  h_check_domain "$CHAT_ID" "$TEXT" ;;
-          add_ip) h_add_ip       "$CHAT_ID" "$TEXT" ;;
-          del_ip) h_del_ip       "$CHAT_ID" "$TEXT" ;;
-        esac
-        i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
       fi
+
+      # Команда текстом: пульт приходит новым сообщением внизу чата.
+      panel_reset "$CHAT_ID"
     fi
 
     # ── Command dispatch ──────────────────────────────────────────────────
-    CMD=$(printf '%s' "$TEXT" | awk '{print $1}')
+    CMD=$(printf '%s' "$TEXT" | awk '{print $1}' | sed 's/@.*//')
     ARG=$(printf '%s' "$TEXT" | sed 's/^[^ ]* *//')
+    [ "$ARG" = "$TEXT" ] && ARG=""
 
     case "$CMD" in
-      # Navigation — /start always sends a FRESH message (clears stale sticky)
-      /start)
-        sticky_clear
-        h_widget_home "$CHAT_ID" fresh
-        ;;
-      /menu|menu)
-        rm -f "$WAIT_FILE"
-        h_widget_home "$CHAT_ID"
-        ;;
-
-      # Info
-      status)            h_widget_home  "$CHAT_ID" ;;
-      status_full|/status) h_status     "$CHAT_ID" ;;
-      server|/server)    h_servers_menu "$CHAT_ID" ;;
-      servers_menu)      h_servers_menu "$CHAT_ID" ;;
-      switch_list)       h_switch_list  "$CHAT_ID" ;;
-      stats|/stats)      h_stats        "$CHAT_ID" ;;
-      test_config)       h_test         "$CHAT_ID" ;;
-
-      # VPN control
-      do_on)             h_on      "$CHAT_ID" ;;
+      # Обзор
+      /start|/menu|menu|status) h_home "$CHAT_ID" ;;
+      do_on|/on)         h_on      "$CHAT_ID" ;;
       confirm_off)
-        update_menu "$CHAT_ID" \
-          "⚠️ <b>Выключить VPN?</b>
-
-Трафик пойдёт напрямую, сайты с умным шифрованием станут недоступны." \
-          "$(confirm_keyboard off)"
-        ;;
-      do_off)            h_off     "$CHAT_ID" ;;
-      /on)               h_on      "$CHAT_ID" ;;
-      /off)              h_off     "$CHAT_ID" ;;
-
+        confirm_page "$CHAT_ID" home "Выключить туннель?" \
+          "Трафик пойдёт напрямую, сайты из списков перестанут открываться через VPN." \
+          off Выключить danger menu ;;
+      do_off|/off)       h_off     "$CHAT_ID" ;;
       confirm_restart)
-        update_menu "$CHAT_ID" \
-          "⚠️ <b>Перезапустить VPN?</b>
+        confirm_page "$CHAT_ID" home "Перезапустить VPN?" \
+          "Xray и Hysteria перезапустятся, связь пропадёт на 2–3 секунды." \
+          restart Перезапустить primary menu ;;
+      do_restart|/restart) h_restart "$CHAT_ID" ;;
 
-Xray + Hysteria2 (если активен) — перерыв ~2–3 сек." \
-          "$(confirm_keyboard restart)"
-        ;;
-      do_restart)        h_restart "$CHAT_ID" ;;
-      /restart)          h_restart "$CHAT_ID" ;;
-
-      # Domains
-      list|/list)        h_list       "$CHAT_ID" ;;
-      list_ip)           h_list_ip    "$CHAT_ID" ;;
-      log|/log)          h_log        "$CHAT_ID" ;;
-
-      prompt_add)
-        printf '%s' "add|${CHAT_ID}" > "$WAIT_FILE"
-        update_menu "$CHAT_ID" \
-          "➕ <b>Добавить домен в туннель</b>
-
-Введите домен (например: <code>example.com</code>):" \
-          "$(back_keyboard)"
-        ;;
-      prompt_del)
-        printf '%s' "del|${CHAT_ID}" > "$WAIT_FILE"
-        update_menu "$CHAT_ID" "➖ <b>Удалить домен</b>
-
-Введите домен для удаления из туннеля:" "$(back_keyboard)"
-        ;;
-      prompt_check)
-        printf '%s' "check|${CHAT_ID}" > "$WAIT_FILE"
-        update_menu "$CHAT_ID" "🔍 <b>Проверить маршрут</b>
-
-Введите домен для проверки:" "$(back_keyboard)"
-        ;;
-      prompt_add_ip)
-        printf '%s' "add_ip|${CHAT_ID}" > "$WAIT_FILE"
-        update_menu "$CHAT_ID" \
-          "➕ <b>Добавить IP/подсеть</b>
-
-Введите IP или CIDR (например: <code>1.2.3.0/24</code>):" \
-          "$(back_keyboard)"
-        ;;
-      prompt_del_ip)
-        printf '%s' "del_ip|${CHAT_ID}" > "$WAIT_FILE"
-        update_menu "$CHAT_ID" \
-          "➖ <b>Удалить IP/подсеть</b>
-
-Введите IP или CIDR для удаления:" \
-          "$(back_keyboard)"
-        ;;
-
-      add|/add)
-        if [ -n "$ARG" ]; then h_add_domain "$CHAT_ID" "$ARG"
-        else
-          printf '%s' "add|${CHAT_ID}" > "$WAIT_FILE"
-          update_menu "$CHAT_ID" "➕ Введите домен для добавления:" "$(back_keyboard)"
-        fi ;;
-      del|/del)
-        if [ -n "$ARG" ]; then h_del_domain "$CHAT_ID" "$ARG"
-        else
-          printf '%s' "del|${CHAT_ID}" > "$WAIT_FILE"
-          update_menu "$CHAT_ID" "➖ Введите домен для удаления:" "$(back_keyboard)"
-        fi ;;
-      check|/check)
-        if [ -n "$ARG" ]; then h_check_domain "$CHAT_ID" "$ARG"
-        else
-          printf '%s' "check|${CHAT_ID}" > "$WAIT_FILE"
-          update_menu "$CHAT_ID" "🔍 Введите домен для проверки:" "$(back_keyboard)"
-        fi ;;
-
-      # Submenus
-      domains_menu)
-        update_page "$CHAT_ID" "Домены" "" "$(domains_keyboard)" ;;
-      tools_menu)
-        update_page "$CHAT_ID" "Инструменты" "" "$(tools_keyboard)" ;;
-      more_menu)
-        update_page "$CHAT_ID" "Ещё" "" \
-          '{"inline_keyboard":[
-            [{"text":"Статус","callback_data":"status_full","style":"primary"},{"text":"Настройки","callback_data":"settings"}],
-            [{"text":"Инструменты","callback_data":"tools_menu"},{"text":"Помощь","callback_data":"help"}]
-          ]}' ;;
-
-      # Settings screen
-      /settings|settings)    h_settings          "$CHAT_ID" ;;
-      settings_advanced)     h_settings_advanced "$CHAT_ID" ;;
-      backup_menu)           h_backup_menu       "$CHAT_ID" ;;
-      failover_settings)     h_failover_settings "$CHAT_ID" ;;
-      pref_pick_list)        h_pref_pick_list    "$CHAT_ID" ;;
-      backup_pick_list)      h_backup_pick_list  "$CHAT_ID" ;;
-      clear_backup)          h_clear_backup      "$CHAT_ID" ;;
-      failover_time_menu)    h_failover_time_menu "$CHAT_ID" ;;
-      toggle_auto_return)    h_toggle_auto_return "$CHAT_ID" ;;
-      set_pref_*)
-        PREF_IDX=$(printf '%s' "$CMD" | sed 's/set_pref_//')
-        h_set_preferred "$CHAT_ID" "$PREF_IDX" ;;
-      set_backup_*)
-        BACK_IDX=$(printf '%s' "$CMD" | sed 's/set_backup_//')
-        h_set_backup "$CHAT_ID" "$BACK_IDX" ;;
-      set_ft_*)
-        FT_MINS=$(printf '%s' "$CMD" | sed 's/set_ft_//')
-        h_set_failover_time "$CHAT_ID" "$FT_MINS" ;;
-
-      toggle_auto_upg)
-        [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-        if [ "${KOX_AUTO_UPGRADE:-no}" = "yes" ]; then conf_set KOX_AUTO_UPGRADE no
-        else conf_set KOX_AUTO_UPGRADE yes; fi
-        h_settings_advanced "$CHAT_ID" ;;
-      toggle_auto_lst)
-        [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-        if [ "${KOX_AUTO_LIST_UPDATE:-no}" = "yes" ]; then conf_set KOX_AUTO_LIST_UPDATE no
-        else conf_set KOX_AUTO_LIST_UPDATE yes; fi
-        h_settings_advanced "$CHAT_ID" ;;
-      toggle_notify_upg)
-        [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-        if [ "${KOX_UPGRADE_NOTIFY:-yes}" = "yes" ]; then upgrade_disable_notify
-        else upgrade_enable_notify; fi
-        h_settings_advanced "$CHAT_ID" ;;
-      toggle_notify_lst)
-        [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
-        if [ "${KOX_LIST_NOTIFY:-yes}" = "yes" ]; then lists_disable_notify
-        else lists_enable_notify; fi
-        h_settings_advanced "$CHAT_ID" ;;
-
-      # Server switching
-      srv_already_active)
-        [ -n "$CB_ID" ] && api_call "answerCallbackQuery" \
-          "{\"callback_query_id\":\"${CB_ID}\",\"text\":\"✅ Уже подключено к этому серверу\"}" >/dev/null 2>&1
-        ;;
-      switch_srv_*)
-        SRV_IDX=$(printf '%s' "$CMD" | sed 's/switch_srv_//')
-        h_do_switch "$CHAT_ID" "$SRV_IDX"
-        ;;
-
-      # Set subscription URL manually
+      # Серверы
+      /server|/servers|server|servers_menu) h_servers_menu "$CHAT_ID" ;;
+      switch_list)       h_switch_list  "$CHAT_ID" ;;
+      srv_already_active) cb_toast "Вы уже на этом сервере" ;;
+      switch_srv_*)      h_do_switch "$CHAT_ID" "${CMD#switch_srv_}" ;;
+      do_update_sub)     h_update_sub "$CHAT_ID" ;;
+      failover_settings) h_failover_settings "$CHAT_ID" ;;
+      pref_pick_list)    h_failover_pick_list "$CHAT_ID" pref ;;
+      backup_pick_list)  h_failover_pick_list "$CHAT_ID" backup ;;
+      set_pref_*)        h_set_failover_server "$CHAT_ID" "${CMD#set_pref_}" pref ;;
+      set_backup_*)      h_set_failover_server "$CHAT_ID" "${CMD#set_backup_}" backup ;;
+      clear_backup)      h_clear_backup "$CHAT_ID" ;;
+      failover_time_menu) h_failover_time_menu "$CHAT_ID" ;;
+      set_ft_*)          h_set_failover_time "$CHAT_ID" "${CMD#set_ft_}" ;;
+      toggle_auto_return) h_toggle_auto_return "$CHAT_ID" ;;
+      confirm_switch_auto)
+        confirm_page "$CHAT_ID" servers "Проверить failover?" \
+          "KOX перейдёт на первый рабочий сервер из подписки, резервный проверяется первым." \
+          switch_auto Проверить primary failover_settings ;;
+      do_switch_auto)    h_switch_auto "$CHAT_ID" ;;
       /sub)
         if [ -n "$ARG" ]; then
           conf_set KOX_SUB_URL "$ARG"
-          update_menu "$CHAT_ID" "✅ <b>URL подписки сохранён:</b>
-<code>${ARG}</code>
-
-Теперь доступно переключение серверов." "$(main_keyboard)"
+          note_set "Ссылка подписки сохранена"
         else
-          update_menu "$CHAT_ID" "Использование: <code>/sub https://...</code>" "$(back_keyboard)"
+          note_set "Отправьте /sub и ссылку на подписку"
         fi
-        ;;
+        h_servers_menu "$CHAT_ID" ;;
 
-      # Legacy cleanup
-      clean_legacy)         h_clean_legacy "$CHAT_ID" ;;
-      clean_legacy_confirm) h_clean_legacy_confirm "$CHAT_ID" ;;
-
-      # KOX upgrade notification callbacks
-      kox_do_upgrade)  h_kox_do_upgrade "$CHAT_ID" ;;
-      kox_snooze_upgrade_1)
-        upgrade_set_snooze 1
-        api_call "answerCallbackQuery" "{\"callback_query_id\":\"${CB_ID}\",\"text\":\"⏰ Напомним завтра\"}" >/dev/null 2>&1
-        update_menu "$CHAT_ID" "⏰ <b>Напомним об обновлении KOX завтра</b>" ;;
-      kox_snooze_upgrade_30)
-        upgrade_set_snooze 30
-        api_call "answerCallbackQuery" "{\"callback_query_id\":\"${CB_ID}\",\"text\":\"📅 Напомним через месяц\"}" >/dev/null 2>&1
-        update_menu "$CHAT_ID" "📅 <b>Отложено на 30 дней</b>" ;;
-      kox_upgrade_notify_off)
-        upgrade_disable_notify
-        api_call "answerCallbackQuery" "{\"callback_query_id\":\"${CB_ID}\",\"text\":\"🔕 Уведомления отключены\"}" >/dev/null 2>&1
-        update_menu "$CHAT_ID" "🔕 <b>Уведомления об обновлении KOX отключены</b>
-
-Включить: <code>/settings</code> → Уведомления KOX" ;;
-
-      # Lists management
+      # Домены
+      domains_menu)      h_domains_menu "$CHAT_ID" ;;
+      list|/list)        h_list    "$CHAT_ID" ;;
+      list_ip)           h_list_ip "$CHAT_ID" ;;
+      prompt_add)
+        prompt_page "$CHAT_ID" add "Добавить домен" \
+          "Отправьте домен сообщением, например <code>example.com</code>. Он пойдёт через туннель." domains_menu ;;
+      prompt_del)
+        prompt_page "$CHAT_ID" del "Удалить домен" \
+          "Отправьте домен, который убрать из туннеля." domains_menu ;;
+      prompt_check)
+        prompt_page "$CHAT_ID" check "Проверить домен" \
+          "Отправьте домен — покажу, идёт он через туннель или напрямую." domains_menu ;;
+      prompt_add_ip)
+        prompt_page "$CHAT_ID" add_ip "Добавить IP" \
+          "Отправьте IP или подсеть, например <code>1.2.3.0/24</code>." list_ip ;;
+      prompt_del_ip)
+        prompt_page "$CHAT_ID" del_ip "Удалить IP" \
+          "Отправьте IP или подсеть, которую убрать из туннеля." list_ip ;;
+      add|/add)
+        if [ -n "$ARG" ]; then h_add_domain "$CHAT_ID" "$ARG"
+        else prompt_page "$CHAT_ID" add "Добавить домен" "Отправьте домен сообщением, например <code>example.com</code>." domains_menu; fi ;;
+      del|/del)
+        if [ -n "$ARG" ]; then h_del_domain "$CHAT_ID" "$ARG"
+        else prompt_page "$CHAT_ID" del "Удалить домен" "Отправьте домен, который убрать из туннеля." domains_menu; fi ;;
+      check|/check)
+        if [ -n "$ARG" ]; then h_check_domain "$CHAT_ID" "$ARG"
+        else prompt_page "$CHAT_ID" check "Проверить домен" "Отправьте домен — покажу, идёт он через туннель или напрямую." domains_menu; fi ;;
       /listcats|listcats) h_list_cats "$CHAT_ID" ;;
-      list_load_all)       h_list_load_all "$CHAT_ID" ;;
-      /listupdate|listupdate) h_lists_update "$CHAT_ID" ;;
-
-      lists_do_update)
-        h_lists_update "$CHAT_ID" ;;
+      list_load_all|lists_load_all) h_list_load_all "$CHAT_ID" ;;
+      /listupdate|listupdate|lists_do_update) h_lists_update "$CHAT_ID" ;;
       lists_apply_xray)
-        send_typing "$CHAT_ID"
         /opt/bin/kox list-update >/dev/null 2>&1 &
-        update_menu "$CHAT_ID" "⚡ <b>Применяю обновления...</b>
-
-Xray перезапустится через несколько секунд." ;;
-
-      lists_load_all)
-        send_typing "$CHAT_ID"
-        update_menu "$CHAT_ID" "⏳ <b>Загружаю все категории...</b>
-
-Это займёт ~30 секунд..."
-        /opt/bin/kox list-load all >> /opt/var/log/kox-bot.log 2>&1 &
-        sleep 5
-        LOADED=$(cat "${KOX_LISTS_DIR}/kox-lists-loaded.conf" 2>/dev/null | grep -v '^$' | wc -l | tr -d ' ')
-        update_menu "$CHAT_ID" "✅ <b>Загружено ${LOADED} категорий!</b>
-
-Все домены добавлены в туннель. Xray перезапущен." ;;
+        note_set "Применяю списки, Xray перезапустится через несколько секунд"
+        h_domains_menu "$CHAT_ID" ;;
       lists_snooze_1)
         lists_set_snooze 1
-        api_call "answerCallbackQuery" "{\"callback_query_id\":\"${CB_ID}\",\"text\":\"⏰ Напомним завтра\"}" >/dev/null 2>&1
-        update_menu "$CHAT_ID" "⏰ <b>Отложено на 1 день</b>" ;;
+        cb_toast "Напомним завтра"
+        h_home "$CHAT_ID" ;;
       lists_snooze_30)
         lists_set_snooze 30
-        api_call "answerCallbackQuery" "{\"callback_query_id\":\"${CB_ID}\",\"text\":\"📅 Напомним через месяц\"}" >/dev/null 2>&1
-        update_menu "$CHAT_ID" "📅 <b>Отложено на 30 дней</b>" ;;
+        cb_toast "Напомним через месяц"
+        h_home "$CHAT_ID" ;;
       lists_disable_notify)
         lists_disable_notify
-        api_call "answerCallbackQuery" "{\"callback_query_id\":\"${CB_ID}\",\"text\":\"🔕 Уведомления отключены\"}" >/dev/null 2>&1
-        update_menu "$CHAT_ID" "🔕 <b>Уведомления о списках отключены</b>
-
-Включить: <code>/settings</code>" ;;
+        cb_toast "Уведомления о списках выключены"
+        note_set "Включить снова: Ещё → Настройки"
+        h_home "$CHAT_ID" ;;
       /listnotify)
-        if [ "$ARG" = "on" ]; then lists_enable_notify
-          update_menu "$CHAT_ID" "🔔 <b>Уведомления о списках включены</b>"
-        elif [ "$ARG" = "off" ]; then lists_disable_notify
-          update_menu "$CHAT_ID" "🔕 <b>Уведомления о списках отключены</b>"
-        else
-          update_menu "$CHAT_ID" "Использование: <code>/listnotify on</code> или <code>/listnotify off</code>"
-        fi ;;
+        case "$ARG" in
+          on)  lists_enable_notify;  note_set "Уведомления о списках включены" ;;
+          off) lists_disable_notify; note_set "Уведомления о списках выключены" ;;
+          *)   note_set "Используйте /listnotify on или /listnotify off" ;;
+        esac
+        h_settings "$CHAT_ID" ;;
 
-      # Maintenance
-      do_backup)         h_backup   "$CHAT_ID" ;;
-      do_fix_nat)        h_fix_nat  "$CHAT_ID" ;;
-      do_update_sub)     h_update_sub "$CHAT_ID" ;;
+      # Ещё
+      more_menu|tools_menu) h_more "$CHAT_ID" ;;
+      diag|status_full|stats|/status|/stats) h_diag "$CHAT_ID" ;;
+      log|/log)          h_log "$CHAT_ID" ;;
       watchdog_log)      h_watchdog_log "$CHAT_ID" ;;
-      restore_list)      h_restore_list "$CHAT_ID" ;;
-      confirm_switch_auto)
-        update_menu "$CHAT_ID" \
-          "⚠️ <b>Запустить auto-failover?</b>
-
-Текущий сервер будет заменён на первый рабочий (резервный — если задан в настройках)." \
-          "$(confirm_keyboard switch_auto)"
-        ;;
-      do_switch_auto)    h_switch_auto "$CHAT_ID" ;;
-      restore_*)
-        REST_IDX=$(printf '%s' "$CMD" | sed 's/restore_//')
-        h_do_restore "$CHAT_ID" "$REST_IDX" ;;
+      test_config)       h_test "$CHAT_ID" ;;
+      do_fix_nat)        h_fix_nat "$CHAT_ID" ;;
+      clean_legacy)      h_clean_legacy "$CHAT_ID" ;;
+      clean_legacy_confirm) h_clean_legacy_confirm "$CHAT_ID" ;;
       confirm_clearlog)
-        update_menu "$CHAT_ID" \
-          "⚠️ <b>Очистить все логи?</b>
-
-Будут обнулены: xray-err.log, xray-acc.log, kox-bot.log" \
-          "$(confirm_keyboard clearlog)"
-        ;;
+        confirm_page "$CHAT_ID" more "Очистить журналы?" \
+          "Будут обнулены xray-err.log, xray-acc.log и kox-bot.log." \
+          clearlog Очистить danger diag ;;
       do_clearlog)       h_clearlog "$CHAT_ID" ;;
-
-      help|/help)        h_help     "$CHAT_ID" ;;
-
-      # Update now (direct command without waiting for notification)
-      /update)
-        sticky_clear
-        h_kox_do_upgrade "$CHAT_ID"
-        ;;
-
-      # "Back to menu" from confirm/prompt screens
-      menu)
-        rm -f "$WAIT_FILE"
-        h_widget_home "$CHAT_ID"
-        ;;
+      backup_menu)       h_backup_menu "$CHAT_ID" ;;
+      do_backup)         h_backup "$CHAT_ID" ;;
+      restore_list)      h_restore_list "$CHAT_ID" ;;
+      restore_*)         h_do_restore "$CHAT_ID" "${CMD#restore_}" ;;
+      /settings|settings|settings_advanced) h_settings "$CHAT_ID" ;;
+      toggle_auto_upg)
+        if [ "$(conf_get KOX_AUTO_UPGRADE)" = "yes" ]; then
+          conf_set KOX_AUTO_UPGRADE no;  cb_toast "Автообновление KOX выключено"
+        else
+          conf_set KOX_AUTO_UPGRADE yes; cb_toast "Автообновление KOX включено"
+        fi
+        h_settings "$CHAT_ID" ;;
+      toggle_auto_lst)
+        if [ "$(conf_get KOX_AUTO_LIST_UPDATE)" = "yes" ]; then
+          conf_set KOX_AUTO_LIST_UPDATE no;  cb_toast "Автообновление списков выключено"
+        else
+          conf_set KOX_AUTO_LIST_UPDATE yes; cb_toast "Автообновление списков включено"
+        fi
+        h_settings "$CHAT_ID" ;;
+      toggle_notify_upg)
+        if [ "$(conf_get KOX_UPGRADE_NOTIFY)" = "no" ]; then
+          upgrade_enable_notify;  cb_toast "Уведомления об обновлениях включены"
+        else
+          upgrade_disable_notify; cb_toast "Уведомления об обновлениях выключены"
+        fi
+        h_settings "$CHAT_ID" ;;
+      toggle_notify_lst)
+        if [ "$(conf_get KOX_LIST_NOTIFY)" = "no" ]; then
+          lists_enable_notify;  cb_toast "Уведомления о списках включены"
+        else
+          lists_disable_notify; cb_toast "Уведомления о списках выключены"
+        fi
+        h_settings "$CHAT_ID" ;;
+      kox_do_upgrade|/update) h_kox_do_upgrade "$CHAT_ID" ;;
+      kox_snooze_upgrade_1)
+        upgrade_set_snooze 1
+        cb_toast "Напомним завтра"
+        h_home "$CHAT_ID" ;;
+      kox_snooze_upgrade_30)
+        upgrade_set_snooze 30
+        cb_toast "Напомним через месяц"
+        h_home "$CHAT_ID" ;;
+      kox_upgrade_notify_off)
+        upgrade_disable_notify
+        cb_toast "Уведомления об обновлениях выключены"
+        note_set "Включить снова: Ещё → Настройки"
+        h_home "$CHAT_ID" ;;
+      help|/help)        h_help "$CHAT_ID" ;;
 
       *)
-        update_menu "$CHAT_ID" "❓ Используйте кнопки меню:" "$(main_keyboard)"
-        ;;
+        note_set "Не понял команду. Пользуйтесь кнопками или /help"
+        h_home "$CHAT_ID" ;;
     esac
 
+    [ "$IS_CB" = "1" ] && cb_toast ""
     i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"
   done
 done

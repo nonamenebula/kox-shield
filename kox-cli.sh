@@ -4,7 +4,7 @@
 PATH=/opt/sbin:/opt/bin:/sbin:/usr/sbin:/usr/bin:/bin
 export PATH
 
-KOX_VERSION="2026.12.21.36"
+KOX_VERSION="2026.12.21.37"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="$(dirname "$0")/kox-lib.sh"
@@ -2087,32 +2087,9 @@ pgrep xray >/dev/null 2>&1 || exit 0' "$NAT_FILE" 2>/dev/null && \
   sep
   ok "Обновление завершено! Версия: ${W}v${REMOTE_VERSION}${N}"
   info "Перезапускаю Telegram бота..."
-  # Step 1: SIGTERM all kox-bot instances.
-  # BusyBox on Keenetic doesn't have pkill — match by /proc/*/cmdline.
-  for p in /proc/[0-9]*/cmdline; do
-    if grep -q "kox-bot" "$p" 2>/dev/null; then
-      pid=${p#/proc/}; pid=${pid%/cmdline}
-      kill "$pid" 2>/dev/null
-    fi
-  done
-  sleep 2
-  # Step 2: SIGKILL any stragglers.  This also handles the deferred-SIGTERM
-  # race: when kox_upgrade is called synchronously from the bot, BusyBox ash
-  # defers SIGTERM to the parent while it waits for us (a child process).
-  # So the bot that launched us may still be alive and holding the lock file
-  # at this point.  We must force-kill it and clear the lock before starting
-  # the new bot, otherwise S90kox-bot start() sees the stale lock and skips.
-  for p in /proc/[0-9]*/cmdline; do
-    if grep -q "kox-bot" "$p" 2>/dev/null; then
-      pid=${p#/proc/}; pid=${pid%/cmdline}
-      kill -9 "$pid" 2>/dev/null
-    fi
-  done
-  sleep 1
-  # Step 3: Remove stale lock unconditionally — no legitimate bot is running.
-  rm -f /tmp/kox-bot.lock /tmp/kox-bot-wait 2>/dev/null || true
-  # Step 4: Start fresh.
-  "$BOT_INIT" start >/dev/null 2>&1 && ok "Бот перезапущен" || warn "Не удалось запустить бота"
+  # S90kox-bot restart гасит все процессы бота (и тот, что запустил upgrade) и
+  # поднимает один. Замок не трогаем: если watchdog успел поднять бота, start это увидит.
+  "$BOT_INIT" restart >/dev/null 2>&1 && ok "Бот перезапущен" || warn "Не удалось запустить бота"
   info "Изменения в консоли вступят в силу в следующем SSH-сеансе"
 
   # Suggest loading domain lists if none loaded

@@ -590,6 +590,13 @@ if [ -f "$BOT_INIT" ]; then
     BOT_PID=$(cat "$BOT_LOCK" 2>/dev/null)
     kill -0 "$BOT_PID" 2>/dev/null && BOT_RUNNING=1
   fi
+  # Во время kox upgrade бота перезапускает сам upgrade. Запуск ещё и отсюда
+  # даёт два бота на одном токене и Conflict в getUpdates.
+  if [ "$BOT_RUNNING" = "0" ]; then
+    for _p in /proc/[0-9]*/cmdline; do
+      tr '\0' ' ' < "$_p" 2>/dev/null | grep -q 'bin/kox upgrade' && { BOT_RUNNING=1; break; }
+    done
+  fi
   if [ "$BOT_RUNNING" = "0" ]; then
     log "Telegram бот не работает — перезапускаю"
     rm -f "$BOT_LOCK" 2>/dev/null
