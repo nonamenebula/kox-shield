@@ -40,17 +40,20 @@ stop() {
   # Kill ALL remaining kox-bot instances (handles trap/race conditions).
   # NOTE: BusyBox on Keenetic does NOT have pkill — fall back to killall on
   # a wrapper script name, which won't match (kox-bot is run as `sh /opt/bin/kox-bot`).
-  # Match by walking /proc instead.
+  # Match by walking /proc instead. Ищем путь демона, а не «kox-bot»:
+  # иначе под шаблон попадает сам S90kox-bot и restart убивает себя до start.
   for p in /proc/[0-9]*/cmdline; do
-    if grep -q "kox-bot" "$p" 2>/dev/null; then
+    if grep -q "$DAEMON" "$p" 2>/dev/null; then
       pid=${p#/proc/}; pid=${pid%/cmdline}
+      [ "$pid" = "$$" ] && continue
       kill "$pid" 2>/dev/null
     fi
   done
   sleep 1
   for p in /proc/[0-9]*/cmdline; do
-    if grep -q "kox-bot" "$p" 2>/dev/null; then
+    if grep -q "$DAEMON" "$p" 2>/dev/null; then
       pid=${p#/proc/}; pid=${pid%/cmdline}
+      [ "$pid" = "$$" ] && continue
       kill -9 "$pid" 2>/dev/null
     fi
   done

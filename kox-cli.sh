@@ -4,7 +4,7 @@
 PATH=/opt/sbin:/opt/bin:/sbin:/usr/sbin:/usr/bin:/bin
 export PATH
 
-KOX_VERSION="2026.12.09.35"
+KOX_VERSION="2026.12.21.36"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="$(dirname "$0")/kox-lib.sh"
@@ -18,7 +18,7 @@ BACKUP_DIR="/opt/etc/xray/backups"
 XRAY_INIT="/opt/etc/init.d/S24xray"
 BOT_INIT="/opt/etc/init.d/S90kox-bot"
 HYSTERIA_BIN="/opt/sbin/hysteria"
-HYSTERIA_UPSTREAM="2.14.0"
+HYSTERIA_UPSTREAM="2.14.1"
 HYSTERIA_CONF="/opt/etc/hysteria/client.yaml"
 HYSTERIA_INIT="/opt/etc/init.d/S25hysteria"
 HYSTERIA_SOCKS_PORT="11888"

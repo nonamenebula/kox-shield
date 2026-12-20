@@ -3,7 +3,7 @@
 # Bot API 9.4+: colored buttons, sticky menu, clean chat
 # https://kox.nonamenebula.ru
 
-KOX_VERSION="2026.11.16.30"
+KOX_VERSION="2026.12.21.36"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="/opt/etc/kox-lib.sh"
@@ -21,6 +21,8 @@ LOCK_FILE="/tmp/kox-bot.lock"
 WAIT_FILE="/tmp/kox-bot-wait"
 # Sticky message: one message per chat, always edited in-place
 STICKY_FILE="/opt/etc/xray/.kox-bot-sticky"
+# id сообщения-пульта: экраны меняются в нём, а не новыми сообщениями.
+WIDGET_FILE="/opt/etc/xray/.kox-bot-widget"
 XRAY_INIT="/opt/etc/init.d/S24xray"
 DOMAIN_MARKER="kox-custom-marker"
 IP_MARKER="192.0.2.255/32"
@@ -114,6 +116,66 @@ bot_current_server_host() {
   grep -m1 '"address"' "$CONF" 2>/dev/null | sed 's/.*"address": *"\([^"]*\)".*/\1/'
 }
 
+# Название сервера с флагом из подписки. В файл попадает только имя, не ссылка.
+bot_cache_server_label() {
+  local HOST="$1" REMARK="$2"
+  [ -z "$HOST" ] || [ -z "$REMARK" ] && return 0
+  case "$REMARK" in *"://"*|*"@"*|*"?"*) return 0 ;; esac
+  printf '%s\t%s\n' "$HOST" "$REMARK" > /tmp/kox-srv-label
+}
+
+bot_current_server_label() {
+  local HOST LINE ENC REMARK f CH CL RAW DECODED
+  HOST=$(bot_current_server_host)
+  [ -z "$HOST" ] && { printf '%s' "—"; return; }
+  if [ -f /tmp/kox-srv-label ]; then
+    CH=$(cut -f1 /tmp/kox-srv-label | head -1)
+    CL=$(cut -f2- /tmp/kox-srv-label | head -1)
+    if [ "$CH" = "$HOST" ] && [ -n "$CL" ]; then
+      printf '%s' "$CL"
+      return
+    fi
+  fi
+  for f in /tmp/kox-servers.txt /tmp/kox-cli-servers.txt; do
+    [ -s "$f" ] || continue
+    LINE=$(awk -F '\t' -v h="$HOST" '$2==h {print; exit}' "$f")
+    [ -z "$LINE" ] && continue
+    ENC=$(printf '%s' "$LINE" | cut -f4)
+    case "$ENC" in *"://"*|*"@"*) continue ;; esac
+    case "$ENC" in *%*) REMARK=$(urldecode "$ENC") ;; *) REMARK=$ENC ;; esac
+    case "$REMARK" in *"://"*|*"@"*|*"?"*) continue ;; esac
+    [ -z "$REMARK" ] && continue
+    bot_cache_server_label "$HOST" "$REMARK"
+    printf '%s' "$REMARK"
+    return
+  done
+  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  if [ -n "${KOX_SUB_URL:-}" ]; then
+    RAW=$(tg_curl -fsSL --max-time 12 "$KOX_SUB_URL" 2>/dev/null)
+    DECODED=$(printf '%s' "$RAW" | base64 -d 2>/dev/null || true)
+    [ -z "$DECODED" ] && DECODED=$RAW
+    printf '%s\n' "$DECODED" | grep -E "$KOX_URI_GREP" | while IFS= read -r VLINE; do
+      H=$(uri_host "$VLINE")
+      [ "$H" = "$HOST" ] || continue
+      ENC=$(printf '%s' "$VLINE" | sed 's/.*#//')
+      case "$ENC" in *"://"*|*"@"*) exit 0 ;; esac
+      case "$ENC" in *%*) REMARK=$(urldecode "$ENC") ;; *) REMARK=$ENC ;; esac
+      case "$REMARK" in *"://"*|*"@"*|*"?"*) exit 0 ;; esac
+      [ -n "$REMARK" ] && bot_cache_server_label "$HOST" "$REMARK"
+      exit 0
+    done
+    if [ -f /tmp/kox-srv-label ]; then
+      CH=$(cut -f1 /tmp/kox-srv-label | head -1)
+      CL=$(cut -f2- /tmp/kox-srv-label | head -1)
+      if [ "$CH" = "$HOST" ] && [ -n "$CL" ]; then
+        printf '%s' "$CL"
+        return
+      fi
+    fi
+  fi
+  printf '%s' "$HOST"
+}
+
 bot_failover_status_line() {
   local cur pref back back_rm pref_rm line
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
@@ -194,32 +256,275 @@ delete_msg() {
     "{\"chat_id\":${CHAT},\"message_id\":${MID}}" > /dev/null
 }
 
-# Edit the sticky message OR send new (and save as sticky)
-update_menu() {
-  local CHAT="$1" TEXT="$2" KBD="${3:-$(main_keyboard)}"
-  local STICKY MID
-  STICKY=$(sticky_load)
+# Заголовок приложения. Фон карточек даёт сам Telegram вокруг цитаты и кнопок.
+rich_banner() { :; }
 
-  # Try edit first
-  if [ -n "$STICKY" ]; then
-    local PAYLOAD
-    PAYLOAD=$(jq -cn --argjson c "$CHAT" --argjson m "$STICKY" \
-      --arg t "$TEXT" --argjson k "$KBD" \
-      '{chat_id:$c,message_id:$m,text:$t,parse_mode:"HTML",reply_markup:$k}')
-    local RES
+# Текст экрана становится страницей: заголовок, таблица пар «поле: значение», абзацы.
+rich_compose() {
+  printf '%s\n' "$1" | awk '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    function close_table() { if (table) { print "</table>"; table = 0 } }
+    BEGIN { first = 1; table = 0; pre = 0 }
+    {
+      line = $0
+      if (pre) {
+        print line
+        if (line ~ /<\/pre>/) pre = 0
+        next
+      }
+      if (line ~ /<pre>/) {
+        close_table()
+        print line
+        if (line !~ /<\/pre>/) pre = 1
+        next
+      }
+      if (line ~ /^[ \t]*$/) { close_table(); next }
+      if (first) {
+        first = 0
+        print "<h3>" line "</h3>"
+        next
+      }
+      n = index(line, ":")
+      if (n > 1 && n <= 48) {
+        key = substr(line, 1, n - 1)
+        if (length(key) <= 42 && key !~ /<code/ && key !~ /http/) {
+          val = trim(substr(line, n + 1))
+          if (!table) { print "<table>"; table = 1 }
+          print "<tr><td>" key "</td><td>" val "</td></tr>"
+          next
+        }
+      }
+      close_table()
+      if (line ~ /^<(table|blockquote|h[1-6]|ul|ol|details|tg-)/) print line
+      else print "<p>" line "</p>"
+    }
+    END { close_table() }
+  '
+}
+
+# Кнопки клавиатуры становятся кнопками внутри того же сообщения.
+kbd_to_tg() {
+  local KBD="$1" row n i btn text data style url copy st
+  [ -z "$KBD" ] && return 0
+  printf '%s' "$KBD" | jq -c '.inline_keyboard[]?' 2>/dev/null | while IFS= read -r row; do
+    printf '<tg-button-row>'
+    n=$(printf '%s' "$row" | jq 'length')
+    i=0
+    while [ "$i" -lt "$n" ]; do
+      btn=$(printf '%s' "$row" | jq -c ".[$i]")
+      text=$(printf '%s' "$btn" | jq -r '.text // ""' | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+      data=$(printf '%s' "$btn" | jq -r '.callback_data // empty')
+      style=$(printf '%s' "$btn" | jq -r '.style // empty')
+      url=$(printf '%s' "$btn" | jq -r '.url // empty')
+      copy=$(printf '%s' "$btn" | jq -r '.copy_text.text // empty')
+      if [ -n "$data" ]; then
+        data=$(printf '%s' "$data" | sed 's/&/\&amp;/g; s/"/\&quot;/g; s/</\&lt;/g; s/>/\&gt;/g')
+        st=""
+        [ -n "$style" ] && st=" style=\"$style\""
+        printf '<tg-button type="callback_data"%s data="%s">%s</tg-button>' "$st" "$data" "$text"
+      elif [ -n "$copy" ]; then
+        copy=$(printf '%s' "$copy" | sed 's/&/\&amp;/g; s/"/\&quot;/g; s/</\&lt;/g; s/>/\&gt;/g')
+        printf '<tg-button type="copy_text" text="%s">%s</tg-button>' "$copy" "$text"
+      elif [ -n "$url" ]; then
+        url=$(printf '%s' "$url" | sed 's/&/\&amp;/g; s/"/\&quot;/g; s/</\&lt;/g; s/>/\&gt;/g')
+        printf '<tg-button type="url" url="%s">%s</tg-button>' "$url" "$text"
+      fi
+      i=$((i + 1))
+    done
+    printf '</tg-button-row>\n'
+  done
+}
+
+# Rich-HTML (Bot API 10.1) в обычный Telegram-HTML: kbd — кнопки строками, text — текст.
+rich_parse() {
+  printf '%s\n' "$2" | awk -v mode="$1" -v RSEP="$(printf '\036')" -v FSEP="$(printf '\037')" '
+    function unesc(s) {
+      gsub(/&quot;/, "\"", s); gsub(/&lt;/, "<", s); gsub(/&gt;/, ">", s); gsub(/&amp;/, "\\&", s)
+      return s
+    }
+    function attr(a, name,   p, r, q) {
+      p = index(a, " " name "=\"")
+      if (!p) return ""
+      r = substr(a, p + length(name) + 3)
+      q = index(r, "\"")
+      return substr(r, 1, q - 1)
+    }
+    { s = s $0 "\n" }
+    END {
+      out = ""; kb = ""
+      while ((p = index(s, "<tg-button-row>")) > 0) {
+        out = out substr(s, 1, p - 1)
+        r = substr(s, p + 15)
+        q = index(r, "</tg-button-row>")
+        if (q) { row = substr(r, 1, q - 1); s = substr(r, q + 16) } else { row = r; s = "" }
+        line = ""
+        while ((b = index(row, "<tg-button")) > 0) {
+          row = substr(row, b + 10)
+          e = index(row, ">"); a = substr(row, 1, e - 1); row = substr(row, e + 1)
+          c = index(row, "</tg-button>"); t = substr(row, 1, c - 1); row = substr(row, c + 12)
+          ty = attr(a, "type")
+          if (ty == "url") v = attr(a, "url"); else if (ty == "copy_text") v = attr(a, "text"); else v = attr(a, "data")
+          line = line (line == "" ? "" : RSEP) ty FSEP unesc(v) FSEP unesc(t) FSEP attr(a, "style")
+        }
+        if (line != "") kb = kb line "\n"
+      }
+      out = out s
+      if (mode == "kbd") { printf "%s", kb; exit }
+      res = ""; tdn = 0; inh = 0; inpre = 0
+      while ((p = index(out, "<")) > 0) {
+        e = index(out, ">")
+        if (e < p) break
+        seg = substr(out, 1, p - 1)
+        if (!inpre) gsub(/\n/, "", seg)
+        res = res seg
+        tag = substr(out, p, e - p + 1); out = substr(out, e + 1)
+        name = tolower(tag); sub(/^<\/?/, "", name); sub(/[ \t\/>].*$/, "", name)
+        cl = (substr(tag, 2, 1) == "/")
+        if (name == "pre") inpre = !cl
+        if (name ~ /^h[1-6]$/) { inh = !cl; res = res (cl ? "</b>\n" : "<b>") }
+        else if (name == "br") res = res "\n"
+        else if (name == "tr") { if (cl) res = res "\n"; else tdn = 0 }
+        else if (name == "td" || name == "th") { if (cl) { tdn++; res = res (tdn == 1 ? ": " : "  ") } }
+        else if (name == "li") res = res (cl ? "\n" : "• ")
+        else if (name ~ /^(p|table|ul|ol|summary|div)$/) { if (cl) res = res "\n" }
+        else if (name ~ /^(b|strong)$/) { if (!inh) res = res tag }
+        else if (name ~ /^(i|em|u|ins|s|strike|del|code|pre|a|blockquote|tg-spoiler)$/) res = res tag ((cl && (name == "pre" || name == "blockquote")) ? "\n" : "")
+      }
+      if (!inpre) gsub(/\n/, "", out)
+      res = res out
+      gsub(/[ \t]+\n/, "\n", res)
+      while (gsub(/\n\n\n/, "\n\n", res)) {}
+      sub(/^\n+/, "", res); sub(/\n+$/, "", res)
+      printf "%s", res
+    }
+  '
+}
+
+rich_plain_kbd() {
+  rich_parse kbd "$1" | jq -Rnc '{inline_keyboard:[inputs | select(length > 0) | split("\u001e")
+    | map(split("\u001f") as $f | {text:$f[2]}
+      + (if $f[0] == "url" then {url:$f[1]}
+         elif $f[0] == "copy_text" then {copy_text:{text:$f[1]}}
+         else {callback_data:$f[1]} end)
+      + (if ($f[3] // "") != "" then {style:$f[3]} else {} end))]}'
+}
+
+# Тот же экран обычным HTML. Нужен, если rich-сообщения не проходят или выключены (KOX_BOT_RICH=0).
+plain_show() {
+  local CHAT="$1" HTML="$2" MID="$3" TEXT KBD PAYLOAD RES DESC
+  TEXT=$(rich_parse text "$HTML")
+  [ -z "$TEXT" ] && TEXT="KOX Shield"
+  KBD=$(rich_plain_kbd "$HTML")
+  [ -z "$KBD" ] && KBD='{"inline_keyboard":[]}'
+  if [ -n "$MID" ]; then
+    PAYLOAD=$(jq -cn --argjson c "$CHAT" --arg m "$MID" --arg t "$TEXT" --argjson k "$KBD" \
+      '{chat_id:$c,message_id:($m|tonumber),text:$t,parse_mode:"HTML",reply_markup:$k,link_preview_options:{is_disabled:true}}')
     RES=$(api_call "editMessageText" "$PAYLOAD")
-    if echo "$RES" | jq -e '.ok == true' >/dev/null 2>&1; then
-      return  # Edited in-place — clean!
+    echo "$RES" | jq -e '.ok == true' >/dev/null 2>&1 && return 0
+    DESC=$(echo "$RES" | jq -r '.description // ""')
+    echo "$DESC" | grep -q 'not modified' && return 0
+    log "plain edit mid=$MID: $DESC"
+  fi
+  PAYLOAD=$(jq -cn --argjson c "$CHAT" --arg t "$TEXT" --argjson k "$KBD" \
+    '{chat_id:$c,text:$t,parse_mode:"HTML",reply_markup:$k,link_preview_options:{is_disabled:true}}')
+  RES=$(api_call "sendMessage" "$PAYLOAD")
+  if echo "$RES" | jq -e '.ok == true' >/dev/null 2>&1; then
+    echo "$RES" | jq -r '.result.message_id // ""'
+    return 0
+  fi
+  log "plain send: $(echo "$RES" | jq -r '.description // "?"')"
+  return 1
+}
+
+rich_enabled() { [ "${KOX_BOT_RICH:-1}" != "0" ]; }
+
+# Одно сообщение на весь пульт. Меняется содержимое, новое не шлётся и старое не удаляется.
+rich_show() {
+  local CHAT="$1" HTML="$2" MID PAYLOAD RES DESC NEW EDIT_MID
+  MID=$(widget_load)
+  EDIT_MID="$MID"
+  if rich_enabled; then
+    if [ -n "$MID" ]; then
+      PAYLOAD=$(jq -cn --argjson c "$CHAT" --argjson m "$MID" --arg html "$HTML" \
+        '{chat_id:$c,message_id:($m|tonumber),rich_message:{html:$html}}')
+      RES=$(api_call "editMessageText" "$PAYLOAD")
+      echo "$RES" | jq -e '.ok == true' >/dev/null 2>&1 && return 0
+      DESC=$(echo "$RES" | jq -r '.description // ""')
+      echo "$DESC" | grep -q 'not modified' && return 0
+      [ -z "$RES" ] && { log "rich edit mid=$MID: нет ответа"; return 0; }
+      echo "$DESC" | grep -q 'Too Many Requests' && { log "rich edit: $DESC"; return 0; }
+      log "rich edit mid=$MID: $DESC"
+      echo "$DESC" | grep -qi 'not found\|message to edit\|MESSAGE_ID' && EDIT_MID=""
+    fi
+    if [ -z "$EDIT_MID" ]; then
+      PAYLOAD=$(jq -cn --argjson c "$CHAT" --arg html "$HTML" \
+        '{chat_id:$c,rich_message:{html:$html}}')
+      RES=$(api_call "sendRichMessage" "$PAYLOAD")
+      if echo "$RES" | jq -e '.ok == true' >/dev/null 2>&1; then
+        MID=$(echo "$RES" | jq -r '.result.message_id // ""')
+        [ -n "$MID" ] && widget_save "$MID"
+        return 0
+      fi
+      log "sendRichMessage: $(echo "$RES" | jq -r '.description // "?"'), шлю обычным HTML"
     fi
   fi
+  NEW=$(plain_show "$CHAT" "$HTML" "$EDIT_MID") || return 0
+  [ -n "$NEW" ] && widget_save "$NEW"
+  return 0
+}
 
-  # Fallback: send new message, save as sticky
-  local PAYLOAD RES
-  PAYLOAD=$(jq -cn --argjson c "$CHAT" --arg t "$TEXT" --argjson k "$KBD" \
-    '{chat_id:$c,text:$t,parse_mode:"HTML",reply_markup:$k}')
-  RES=$(api_call "sendMessage" "$PAYLOAD")
-  MID=$(echo "$RES" | jq -r '.result.message_id // ""')
-  [ -n "$MID" ] && sticky_save "$MID"
+# Нижняя панель, как в приложении.
+site_nav() {
+  cat <<'EOF'
+<tg-button-row>
+<tg-button type="callback_data" style="primary" data="menu">Обзор</tg-button>
+<tg-button type="callback_data" data="servers_menu">Серверы</tg-button>
+</tg-button-row>
+<tg-button-row>
+<tg-button type="callback_data" data="domains_menu">Домены</tg-button>
+<tg-button type="callback_data" data="more_menu">Ещё</tg-button>
+</tg-button-row>
+EOF
+}
+
+update_menu() {
+  local CHAT="$1" TEXT="$2" KBD="${3:-{\"inline_keyboard\":[]}}"
+  local HTML
+  HTML="$(rich_banner)
+$(rich_compose "$TEXT")
+$(kbd_to_tg "$KBD")
+$(site_nav)"
+  rich_show "$CHAT" "$HTML"
+}
+
+# Страница сайта: шапка, заголовок, содержимое, действия, нижнее меню.
+update_page() {
+  local CHAT="$1" TITLE="$2" BODY="$3" KBD="${4:-{\"inline_keyboard\":[]}}"
+  local HTML
+  HTML="$(rich_banner)
+<h2>${TITLE}</h2>
+${BODY}
+$(kbd_to_tg "$KBD")
+$(site_nav)"
+  rich_show "$CHAT" "$HTML"
+}
+
+# Уведомление отдельным сообщением. Пульт не подменяется, пока по нему не нажмут.
+rich_notice() {
+  local CHAT="$1" TEXT="$2" KBD="${3:-}"
+  local HTML PAYLOAD RES
+  HTML="$(rich_banner)
+$(rich_compose "$TEXT")
+$(kbd_to_tg "$KBD")
+$(site_nav)"
+  if rich_enabled; then
+    PAYLOAD=$(jq -cn --argjson c "$CHAT" --arg html "$HTML" \
+      '{chat_id:$c,rich_message:{html:$html}}')
+    RES=$(api_call "sendRichMessage" "$PAYLOAD")
+    echo "$RES" | jq -e '.ok == true' >/dev/null 2>&1 && return 0
+    log "rich notice: $(echo "$RES" | jq -r '.description // "?"'), шлю обычным HTML"
+  fi
+  plain_show "$CHAT" "$HTML" "" >/dev/null
 }
 
 # Send informational message (long text, no keyboard) — separate from sticky
@@ -269,15 +574,14 @@ main_keyboard() {
 domains_keyboard() {
   printf '%s' '{
     "inline_keyboard":[
-      [{"text":"📋 Список доменов","callback_data":"list"},
-       {"text":"🔢 IP-список","callback_data":"list_ip"}],
-      [{"text":"➕ Добавить домен","callback_data":"prompt_add"},
-       {"text":"➖ Удалить домен","callback_data":"prompt_del"}],
-      [{"text":"🔍 Проверить домен","callback_data":"prompt_check"},
-       {"text":"➕ Добавить IP","callback_data":"prompt_add_ip"}],
-      [{"text":"➖ Удалить IP","callback_data":"prompt_del_ip"},
-       {"text":"📋 Категории списков","callback_data":"listcats"}],
-      [{"text":"◀️ Главное меню","callback_data":"menu"}]
+      [{"text":"Список","callback_data":"list","style":"primary"},
+       {"text":"IP","callback_data":"list_ip"}],
+      [{"text":"Добавить","callback_data":"prompt_add"},
+       {"text":"Удалить","callback_data":"prompt_del"}],
+      [{"text":"Проверить","callback_data":"prompt_check"},
+       {"text":"Категории","callback_data":"listcats"}],
+      [{"text":"Добавить IP","callback_data":"prompt_add_ip"},
+       {"text":"Удалить IP","callback_data":"prompt_del_ip"}]
     ]
   }'
 }
@@ -285,13 +589,12 @@ domains_keyboard() {
 tools_keyboard() {
   printf '%s' '{
     "inline_keyboard":[
-      [{"text":"📝 Логи Xray","callback_data":"log"},
-       {"text":"🐕 Watchdog лог","callback_data":"watchdog_log"}],
-      [{"text":"🔧 Тест конфига","callback_data":"test_config"},
-       {"text":"🔧 Fix NAT","callback_data":"do_fix_nat"}],
-      [{"text":"💾 Бэкапы →","callback_data":"backup_menu"}],
-      [{"text":"🗑️ Очистить логи","callback_data":"confirm_clearlog"}],
-      [{"text":"◀️ Главное меню","callback_data":"menu"}]
+      [{"text":"Логи","callback_data":"log","style":"primary"},
+       {"text":"Watchdog","callback_data":"watchdog_log"}],
+      [{"text":"Тест","callback_data":"test_config"},
+       {"text":"NAT","callback_data":"do_fix_nat"}],
+      [{"text":"Бэкапы","callback_data":"backup_menu"},
+       {"text":"Очистить логи","callback_data":"confirm_clearlog","style":"danger"}]
     ]
   }'
 }
@@ -302,6 +605,84 @@ confirm_keyboard() {
 
 back_keyboard() {
   printf '{"inline_keyboard":[[{"text":"◀️ Назад в меню","callback_data":"menu","style":"primary"}]]}'
+}
+
+widget_save() { printf '%s' "$1" > "$WIDGET_FILE"; }
+widget_load() { cat "$WIDGET_FILE" 2>/dev/null || echo ""; }
+
+# Короткое состояние карточки. Лимит chat_data — 1024 байта.
+widget_state() {
+  local VPN=1 SRV PROTO PORT XRAY NAT CONN
+  [ -f /tmp/kox-vpn-off ] && VPN=0
+  SRV=$(bot_current_server_host 2>/dev/null || true)
+  [ -z "$SRV" ] && SRV="—"
+  SRV=$(printf '%s' "$SRV" | tr '\n' ' ' | cut -c1-42)
+  PROTO="${KOX_PROTO:-vless}"
+  PORT="${KOX_PORT:-443}"
+  pgrep xray >/dev/null 2>&1 && XRAY=1 || XRAY=0
+  iptables -t nat -L XRAY_REDIRECT 2>/dev/null | grep -q REDIRECT && NAT=1 || NAT=0
+  CONN=$(netstat -tn 2>/dev/null | grep ':10808' 2>/dev/null | wc -l | tr -d ' \n\r')
+  case "$CONN" in ''|*[!0-9]*) CONN=0 ;; esac
+  jq -cn --argjson vpn "$VPN" --arg srv "$SRV" --arg proto "$PROTO" --arg port "$PORT" \
+    --argjson xray "$XRAY" --argjson nat "$NAT" --argjson conn "$CONN" --arg ver "$KOX_VERSION" \
+    '{vpn:$vpn,srv:$srv,proto:$proto,port:$port,xray:$xray,nat:$nat,conn:$conn,ver:$ver}'
+}
+
+widget_refresh() {
+  local CHAT="$1"
+  rich_show "$CHAT" "$(rich_home_html)"
+}
+
+_rich_esc() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
+
+# Карточка главного экрана: HTML прямо в сообщении, кнопки внутри текста.
+rich_home_html() {
+  local DATA VPN SRV PROTO PORT XRAY NAT CONN VER VPN_L XRAY_L NAT_L
+  DATA=$(widget_state)
+  VPN=$(printf '%s' "$DATA" | jq -r '.vpn')
+  SRV=$(printf '%s' "$DATA" | jq -r '.srv')
+  PROTO=$(printf '%s' "$DATA" | jq -r '.proto')
+  PORT=$(printf '%s' "$DATA" | jq -r '.port')
+  XRAY=$(printf '%s' "$DATA" | jq -r '.xray')
+  NAT=$(printf '%s' "$DATA" | jq -r '.nat')
+  CONN=$(printf '%s' "$DATA" | jq -r '.conn')
+  VER=$(printf '%s' "$DATA" | jq -r '.ver')
+  if [ "$VPN" = "1" ]; then VPN_L="включён"; else VPN_L="выключен"; fi
+  if [ "$XRAY" = "1" ]; then XRAY_L="работает"; else XRAY_L="остановлен"; fi
+  if [ "$NAT" = "1" ]; then NAT_L="есть"; else NAT_L="нет"; fi
+  SRV=$(_rich_esc "$SRV")
+  PROTO=$(_rich_esc "$PROTO")
+  LABEL=$(bot_current_server_label)
+  LABEL=$(_rich_esc "$LABEL")
+  NOTE=""
+  if [ -f /tmp/kox-bot-note ]; then
+    NOTE=$(_rich_esc "$(cat /tmp/kox-bot-note)")
+    rm -f /tmp/kox-bot-note
+  fi
+  cat <<EOF
+<h1>KOX</h1>
+<blockquote>
+<p><b>${VPN_L}</b></p>
+<p>${LABEL}</p>
+<p>${PROTO}</p>
+</blockquote>
+EOF
+  [ -n "$NOTE" ] && printf '<p><b>%s</b></p>\n' "$NOTE"
+  cat <<'EOF'
+<tg-button-row>
+<tg-button type="callback_data" style="success" data="do_on">Включить</tg-button>
+<tg-button type="callback_data" style="danger" data="confirm_off">Выключить</tg-button>
+</tg-button-row>
+<tg-button-row>
+<tg-button type="callback_data" data="confirm_restart">Рестарт</tg-button>
+</tg-button-row>
+EOF
+  site_nav
+}
+
+h_widget_home() {
+  local CHAT="$1"
+  rich_show "$CHAT" "$(rich_home_html)"
 }
 
 # ── Handlers ──────────────────────────────────────────────────────────────────
@@ -319,16 +700,18 @@ h_status() {
   case "$CONN" in ''|*[!0-9]*) CONN=0 ;; esac
   ERRSIZE=$(ls -lh "$ERRLOG" 2>/dev/null | awk '{print $5}' || echo "—")
   IPT_TCP=$(iptables -t nat -vL XRAY_REDIRECT 2>/dev/null | grep "REDIRECT.*tcp" | awk '{print $1" pkts"}' | head -1)
-  update_menu "$CHAT" "📊 <b>Статус KOX Shield</b>  <i>v${KOX_VERSION}</i>
-
-Xray:         ${XRAY_OK}
-Порт 10808:   ${PORT_OK}
-iptables:     ${IPT_OK}
-VPN туннель:  ${VPN_ST}
-Сервер:       <code>${SRV:-?}</code>
-Соединений:   <code>${CONN}</code>
-NAT TCP:      <code>${IPT_TCP:-—}</code>
-err.log:      <code>${ERRSIZE}</code>"
+  LABEL=$(bot_current_server_label)
+  update_page "$CHAT" "Статус" "<table>
+<tr><td>Туннель</td><td>${VPN_ST}</td></tr>
+<tr><td>Сервер</td><td><b>$(_rich_esc "$LABEL")</b></td></tr>
+<tr><td>Адрес</td><td><code>$(_rich_esc "${SRV:-—}")</code></td></tr>
+<tr><td>Xray</td><td>${XRAY_OK}</td></tr>
+<tr><td>Порт 10808</td><td>${PORT_OK}</td></tr>
+<tr><td>iptables</td><td>${IPT_OK}</td></tr>
+<tr><td>Соединения</td><td>${CONN}</td></tr>
+<tr><td>NAT TCP</td><td><code>$(_rich_esc "${IPT_TCP:-—}")</code></td></tr>
+<tr><td>Журнал ошибок</td><td><code>$(_rich_esc "${ERRSIZE:-—}")</code></td></tr>
+</table>" "$(back_keyboard)"
 }
 
 h_servers_menu() {
@@ -351,37 +734,22 @@ h_servers_menu() {
   if [ -n "$SUB_URL" ]; then
     KBD=$(jq -cn --arg sub "$SUB_URL" '{
       "inline_keyboard":[
-        [{"text":"🔀 Сменить сервер","callback_data":"switch_list"}],
-        [{"text":"🛡 VPN-failover","callback_data":"failover_settings"}],
-        [{"text":"🔄 Обновить подписку","callback_data":"do_update_sub"}],
-        [{"text":"📋 Скопировать URL подписки","copy_text":{"text":$sub}}],
-        [{"text":"◀️ Главное меню","callback_data":"menu"}]
+        [{"text":"Сменить","callback_data":"switch_list","style":"primary"}],
+        [{"text":"Failover","callback_data":"failover_settings"},{"text":"Обновить подписку","callback_data":"do_update_sub"}],
+        [{"text":"Копировать ссылку","copy_text":{"text":$sub}}]
       ]
     }')
   else
     KBD='{"inline_keyboard":[[{"text":"◀️ Главное меню","callback_data":"menu"}]]}'
   fi
 
-  local MSG="🌐 <b>Текущий сервер</b> [<code>${_proto:-vless}</code>]
-
-Адрес: <code>${_srv:-?}</code>
-Порт:  <code>${_port:-443}</code>"
-  if [ "${_proto:-vless}" = "hysteria2" ]; then
-    MSG="${MSG}
-Auth:  <code>${_auth:-?}</code>"
-  else
-    MSG="${MSG}
-UUID:  <code>${_auth:-?}</code>
-Flow:  <code>${_flow:-}</code>"
-  fi
-  MSG="${MSG}
-SNI:   <code>${_sni:-—}</code>"
-  [ -n "$_hy" ] && MSG="${MSG}
-${_hy}"
-  MSG="${MSG}
-Подписка: <code>${SUB_URL:-не задана}</code>"
-
-  update_menu "$CHAT" "$MSG" "$KBD"
+  BODY="<blockquote>
+<p><b>$(_rich_esc "$(bot_current_server_label)")</b></p>
+<p>$(_rich_esc "${_proto:-vless}") · $(_rich_esc "${_port:-443}")</p>
+</blockquote>"
+  [ -n "$_hy" ] && BODY="${BODY}
+<p>${_hy}</p>"
+  update_page "$CHAT" "Серверы" "$BODY" "$KBD"
 }
 
 # URL-decode %XX encoded string (handles UTF-8 / emoji, no python3 needed)
@@ -483,23 +851,16 @@ URL: <code>${SUB_URL}</code>" "$(back_keyboard)"
     # Sanitize for JSON string: escape backslashes and double-quotes
     BTN_LABEL=$(printf '%s' "$BTN_LABEL" | sed 's/\\/\\\\/g; s/"/\\"/g')
     if [ "$HOST" = "$CURRENT_SRV" ]; then
-      # Current server — tapping it does nothing (noop callback)
-      ROWS="${ROWS},[{\"text\":\"${BTN_LABEL}\",\"callback_data\":\"srv_already_active\"}]"
+      ROWS="${ROWS},[{\"text\":\"${BTN_LABEL}\",\"callback_data\":\"srv_already_active\",\"style\":\"success\"}]"
     else
       ROWS="${ROWS},[{\"text\":\"${BTN_LABEL}\",\"callback_data\":\"switch_srv_${IDX}\"}]"
     fi
-    INFO_TEXT="${INFO_TEXT}${MARK}${PING_ICON} <b>${REMARK}</b> — <code>${HOST}:${PORT}</code> — <code>${PING_MS} ms</code>
-"
   done < /tmp/kox-servers.txt
 
   local KBD
-  KBD="{\"inline_keyboard\":[${ROWS#,},[{\"text\":\"🔄 Обновить\",\"callback_data\":\"switch_list\"},{\"text\":\"◀️ Назад\",\"callback_data\":\"servers_menu\"}]]}"
+  KBD="{\"inline_keyboard\":[${ROWS#,},[{\"text\":\"Обновить\",\"callback_data\":\"switch_list\"}]]}"
 
-  update_menu "$CHAT" "🔀 <b>Выберите сервер:</b>
-
-${INFO_TEXT}
-🟢&lt;50ms  🟡&lt;120ms  🟠&lt;250ms  🔴высокий  ⚫нет ответа
-✅ — текущий сервер" "$KBD"
+  update_page "$CHAT" "Серверы" "<p>Зелёная кнопка — текущий.</p>" "$KBD"
 }
 
 # Actually switch to the selected server (safe: backup + restore on failure)
@@ -702,20 +1063,9 @@ h_do_switch() {
   fi
 
   if [ "$TUNNEL_OK" = "1" ]; then
-    local PROTO_LABEL="VLESS-Reality"
-    [ "$SEL_PROTO" = "hysteria2" ] && PROTO_LABEL="Hysteria2"
-    update_menu "$CHAT" "✅ <b>Переключено на сервер!</b>
-
-<b>${REMARK}</b>
-Протокол: <code>${PROTO_LABEL}</code>
-Адрес: <code>${HOST}</code>
-Порт:  <code>${PORT:-443}</code>
-SNI:   <code>${SNI:-—}</code>
-
-✓ Сервер доступен
-✓ Xray запущен
-✓ VPN-туннель работает (HTTP ${HTTP_CODE})" \
-      "$(main_keyboard)"
+    printf '%s' "Подключено: ${REMARK}" > /tmp/kox-bot-note
+    bot_cache_server_label "$HOST" "$REMARK"
+    h_widget_home "$CHAT"
   else
     # Auto-revert: VPN test failed, restore the previous working config
     local FAIL_REASON
@@ -779,16 +1129,12 @@ h_on() {
   local CHAT="$1"
   rm -f /tmp/kox-vpn-off
   if type kox_apply_nat_rules >/dev/null 2>&1 && kox_apply_nat_rules; then
-    update_menu "$CHAT" "✅ <b>VPN включён</b>
-
-iptables правила применены.
-Трафик идёт через VLESS туннель."
+    printf '%s' "Туннель включён" > /tmp/kox-bot-note
+    h_widget_home "$CHAT"
   elif NAT=$(ls /opt/etc/ndm/netfilter.d/*nat.sh 2>/dev/null | head -1) && [ -n "$NAT" ] && sh "$NAT" 2>/dev/null; then
     sh "$NAT" ip6tables 2>/dev/null || true
-    update_menu "$CHAT" "✅ <b>VPN включён</b>
-
-iptables правила применены.
-Трафик идёт через VLESS туннель."
+    printf '%s' "Туннель включён" > /tmp/kox-bot-note
+    h_widget_home "$CHAT"
   else
     update_menu "$CHAT" "❌ Ошибка применения iptables правил"
   fi
@@ -806,9 +1152,8 @@ h_off() {
   ip6tables -t nat -D PREROUTING -i br0 -p tcp -j XRAY_REDIRECT 2>/dev/null || true
   ip6tables -t mangle -D PREROUTING -i br0 -p udp --dport 443 -j DROP 2>/dev/null || true
   ip6tables -t nat -X XRAY_REDIRECT 2>/dev/null || true
-  update_menu "$CHAT" "❌ <b>VPN выключен</b>
-
-Xray работает, но трафик идёт напрямую."
+  printf '%s' "Туннель выключен, трафик идёт напрямую" > /tmp/kox-bot-note
+  h_widget_home "$CHAT"
 }
 
 h_restart() {
@@ -825,13 +1170,8 @@ h_restart() {
     sleep 1
   fi
   if pgrep xray >/dev/null 2>&1; then
-    if [ "${KOX_PROTO:-vless}" = "hysteria2" ] && pgrep -f hysteria >/dev/null 2>&1; then
-      update_menu "$CHAT" "🔄 <b>VPN перезапущен</b>
-
-✅ Xray + Hysteria2"
-    else
-      update_menu "$CHAT" "🔄 <b>Xray перезапущен успешно</b>"
-    fi
+    printf '%s' "VPN перезапущен" > /tmp/kox-bot-note
+    h_widget_home "$CHAT"
   else
     update_menu "$CHAT" "❌ <b>Xray не запустился!</b>
 Нажмите 📝 Логи для диагностики."
@@ -864,13 +1204,11 @@ h_list() {
   DOMAINS=$(grep '"domain:' "$CONF" 2>/dev/null | grep -v 'kox-custom-marker' | \
     sed 's/.*"domain:\([^"]*\)".*/\1/' | sort | head -50)
   local NOTE=""
-  [ "$COUNT" -gt 50 ] && NOTE="
-<i>...первые 50 из ${COUNT}</i>"
-  # Long content: send as separate info message, then update menu
-  send_info "$CHAT" "📋 <b>Домены в туннеле (${COUNT}):</b>
-
-<pre>${DOMAINS}</pre>${NOTE}"
-  update_menu "$CHAT" "📋 Список доменов отправлен выше (${COUNT} шт.)"
+  [ "$COUNT" -gt 50 ] && NOTE="<p><i>первые 50 из ${COUNT}</i></p>"
+  DOMAINS=$(printf '%s' "$DOMAINS" | sed 's/&/\&amp;/g; s/</\&lt;/g')
+  update_page "$CHAT" "Домены в туннеле" "<p>Всего: <b>${COUNT}</b></p>
+<pre>${DOMAINS}</pre>
+${NOTE}" "$(domains_keyboard)"
 }
 
 h_list_ip() {
@@ -880,13 +1218,12 @@ h_list_ip() {
     grep -v '192\.0\.2\.255' | sed 's/.*"\([0-9./]*\)".*/\1/')
   IPV6=$(grep -E '"[0-9a-f:]+/[0-9]+"' "$CONF" 2>/dev/null | \
     sed 's/.*"\([0-9a-f:./]*\)".*/\1/')
-  send_info "$CHAT" "🔢 <b>IP/подсети в туннеле:</b>
-
-<b>IPv4:</b>
-<pre>${IPS:-пусто}</pre>
-<b>IPv6:</b>
-<pre>${IPV6:-пусто}</pre>"
-  update_menu "$CHAT" "🔢 Список IP отправлен выше"
+  IPS=$(printf '%s' "${IPS:-пусто}" | sed 's/&/\&amp;/g; s/</\&lt;/g')
+  IPV6=$(printf '%s' "${IPV6:-пусто}" | sed 's/&/\&amp;/g; s/</\&lt;/g')
+  update_page "$CHAT" "IP и подсети" "<p><b>IPv4</b></p>
+<pre>${IPS}</pre>
+<p><b>IPv6</b></p>
+<pre>${IPV6}</pre>" "$(domains_keyboard)"
 }
 
 h_log() {
@@ -895,10 +1232,9 @@ h_log() {
   local LOGS
   LOGS=$(tail -25 "$ERRLOG" 2>/dev/null | grep -v "^$" | tail -c 3000)
   [ -z "$LOGS" ] && LOGS="Лог пуст — ошибок нет"
-  send_info "$CHAT" "📝 <b>Последние ошибки Xray:</b>
-
-<pre>${LOGS}</pre>"
-  update_menu "$CHAT" "📝 Логи отправлены выше"
+  LOGS=$(printf '%s' "$LOGS" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+  update_page "$CHAT" "Журнал Xray" "<pre>${LOGS}</pre>" \
+    "$(printf '{"inline_keyboard":[[{"text":"◀️ Инструменты","callback_data":"tools_menu"}]]}')"
 }
 
 h_stats() {
@@ -1114,24 +1450,16 @@ tools_back_keyboard() {
 
 h_help() {
   local CHAT="$1"
-  update_menu "$CHAT" "❓ <b>KOX Shield Bot — справка</b>  <i>v${KOX_VERSION}</i>
-
-<b>Меню кнопок:</b>
-📊 Статус — Xray, VPN, сервер (реальный IP), NAT
-🌐 Серверы — смена, failover, копировать URL подписки
-✅ Вкл / ❌ Выкл / 🔄 Рестарт
-📋 Домены — списки, категории, IP
-🛠 Инструменты — логи, бэкапы, fix NAT
-⚙️ Настройки — failover (⭐ основной + 🛡 резервный)
-
-<b>Команды:</b> <code>/update</code> <code>/sub URL</code> <code>/settings</code>
-
-<b>Безопасность:</b>
-Бот работает через VPN, а при его отсутствии — напрямую.
-При переключении сервера — автооткат если Xray не запустился.
-При падении Xray — watchdog снимает iptables (интернет не пропадает).
-
-🔗 <a href=\"https://t.me/PrivateProxyKox\">t.me/PrivateProxyKox</a>"
+  update_page "$CHAT" "Помощь" "<table>
+<tr><td>Статус</td><td>туннель, Xray, сервер</td></tr>
+<tr><td>Серверы</td><td>смена, failover, подписка</td></tr>
+<tr><td>Домены</td><td>списки, категории, IP</td></tr>
+<tr><td>Инструменты</td><td>логи, бэкапы, NAT</td></tr>
+<tr><td>Настройки</td><td>основной и резервный сервер</td></tr>
+</table>
+<p>Команды: <code>/menu</code> <code>/update</code> <code>/sub</code> <code>/settings</code></p>
+<p>Если Xray не поднялся после смены сервера, возвращается предыдущий. Если Xray упал, watchdog снимает перехват и интернет остаётся.</p>
+<p><a href=\"https://t.me/PrivateProxyKox\">t.me/PrivateProxyKox</a></p>" "$(back_keyboard)"
 }
 
 # ── List update notification helpers ──────────────────────────────────────────
@@ -1220,7 +1548,7 @@ check_kox_update() {
   [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
   if [ "${KOX_AUTO_UPGRADE:-no}" = "yes" ]; then
     log "Auto-upgrading KOX to v${REMOTE_VER}..."
-    send_info "$ADMIN_ID" "🔄 <b>KOX Shield обновляется автоматически</b>
+    rich_notice "$ADMIN_ID" "🔄 <b>KOX Shield обновляется автоматически</b>
 
 Устанавливается версия: <b>v${REMOTE_VER}</b>
 Текущая: <code>v${KOX_VERSION}</code>
@@ -1257,9 +1585,7 @@ $(printf '%s\n' "$CHANGELOG" | awk '
     {"text":"🔕 Отключить","callback_data":"kox_upgrade_notify_off","style":"danger"}
   ]]}'
 
-  PAYLOAD=$(jq -cn --argjson c "$ADMIN_ID" --arg t "$MSG" --argjson k "$KBD" \
-    '{chat_id:$c,text:$t,parse_mode:"HTML",reply_markup:$k}')
-  api_call "sendMessage" "$PAYLOAD" >/dev/null 2>&1
+  rich_notice "$ADMIN_ID" "$MSG" "$KBD"
   printf '%s' "$REMOTE_VER" > "$KOX_VER_NOTIFIED_FILE"
   log "KOX upgrade notification sent for v${REMOTE_VER}"
 }
@@ -1368,9 +1694,7 @@ ${REM_DOMAINS}"
 
 Применить изменения на Xray?"
     KBD='{"inline_keyboard":[[{"text":"⚡ Применить сейчас","callback_data":"lists_apply_xray","style":"success"}]]}'
-    PAYLOAD=$(jq -cn --argjson c "$ADMIN_ID" --arg t "$MSG" --argjson k "$KBD" \
-      '{chat_id:$c,text:$t,parse_mode:"HTML",reply_markup:$k}')
-    api_call "sendMessage" "$PAYLOAD" >/dev/null 2>&1
+    rich_notice "$ADMIN_ID" "$MSG" "$KBD"
     return 0
   fi
 
@@ -1415,9 +1739,7 @@ ${REM_DOMAINS}
     {"text":"🔕 Отключить","callback_data":"lists_disable_notify","style":"danger"}
   ]]}'
 
-  PAYLOAD=$(jq -cn --argjson c "$ADMIN_ID" --arg t "$MSG" --argjson k "$KBD" \
-    '{chat_id:$c,text:$t,parse_mode:"HTML",reply_markup:$k}')
-  api_call "sendMessage" "$PAYLOAD" >/dev/null 2>&1
+  rich_notice "$ADMIN_ID" "$MSG" "$KBD"
   log "Lists update notification sent for v${REMOTE_VER} (add=${NEW_DOMAINS:+yes} rem=${REM_DOMAINS:+yes})"
 }
 
@@ -1433,14 +1755,11 @@ h_lists_update() {
   LOADED=$(cat "${KOX_LISTS_DIR}/kox-lists-loaded.conf" 2>/dev/null || echo "")
   if [ -z "$LOADED" ]; then
     printf '%s\n' "$REMOTE_VER" > "${KOX_LISTS_DIR}/LISTS_VERSION"
-    KBD='{"inline_keyboard":[[{"text":"📋 Загрузить категории","callback_data":"listcats","style":"primary"}]]}'
-    PAYLOAD=$(jq -cn --argjson c "$CHAT" --arg t "✅ <b>Индекс категорий обновлён</b>
+    update_menu "$CHAT" "✅ <b>Индекс категорий обновлён</b>
 
 Версия: <code>v${REMOTE_VER}</code>
-Загруженных категорий нет — выберите нужные:" --argjson k "$KBD" \
-      '{chat_id:$c,text:$t,parse_mode:"HTML",reply_markup:$k}')
-    api_call "sendMessage" "$PAYLOAD" >/dev/null 2>&1
-    update_menu "$CHAT" "✅ Индекс обновлён. Выберите категории для загрузки."
+Загруженных категорий нет — выберите нужные." \
+      '{"inline_keyboard":[[{"text":"📋 Загрузить категории","callback_data":"listcats","style":"primary"}]]}'
     return
   fi
 
@@ -1531,20 +1850,16 @@ h_kox_do_upgrade() {
 
 h_settings() {
   local CHAT="$1"
-  MSG="⚙️ <b>Настройки KOX Shield</b>
-
-🛡 <b>VPN-failover</b> — основной и резервный сервер
-⚙️ <b>Расширенные</b> — автообновления и уведомления"
-
-  KBD=$(jq -cn \
+  update_page "$CHAT" "Настройки" "<table>
+<tr><td>Failover</td><td>основной и резервный сервер</td></tr>
+<tr><td>Расширенные</td><td>автообновление и уведомления</td></tr>
+</table>" \
     '{"inline_keyboard":[
-      [{"text":"🛡 VPN-failover →","callback_data":"failover_settings"}],
-      [{"text":"⚙️ Расширенные →","callback_data":"settings_advanced"}],
-      [{"text":"🧹 Проверить legacy VPN","callback_data":"clean_legacy"}],
-      [{"text":"◀️ Главное меню","callback_data":"menu"}]
-    ]}')
-
-  update_menu "$CHAT" "$MSG" "$KBD"
+      [{"text":"Failover","callback_data":"failover_settings","style":"primary"}],
+      [{"text":"Расширенные","callback_data":"settings_advanced"}],
+      [{"text":"Проверить legacy VPN","callback_data":"clean_legacy"}],
+      [{"text":"Главное меню","callback_data":"menu"}]
+    ]}'
 }
 
 h_settings_advanced() {
@@ -1556,11 +1871,10 @@ h_settings_advanced() {
   NTFY_UPG="${KOX_UPGRADE_NOTIFY:-yes}"; [ "$NTFY_UPG" = "yes" ] && ICON_NUPG="🔔 Вкл" || ICON_NUPG="🔕 Выкл"
   NTFY_LST="${KOX_LIST_NOTIFY:-yes}";    [ "$NTFY_LST" = "yes" ] && ICON_NLST="🔔 Вкл" || ICON_NLST="🔕 Выкл"
 
-  MSG="⚙️ <b>Расширенные настройки</b>
-
-🔄 Автообновление KOX: ${ICON_UPG}
-📋 Автообновление списков: ${ICON_LST}
-${ICON_NUPG} Уведомления KOX / ${ICON_NLST} Уведомления списков"
+  MSG="Автообновление KOX: ${ICON_UPG}
+Автообновление списков: ${ICON_LST}
+Уведомления KOX: ${ICON_NUPG}
+Уведомления списков: ${ICON_NLST}"
 
   KBD=$(jq -cn \
     --arg iu "$ICON_UPG" --arg il "$ICON_LST" \
@@ -1573,7 +1887,12 @@ ${ICON_NUPG} Уведомления KOX / ${ICON_NLST} Уведомления с
       [{"text":"◀️ Назад","callback_data":"settings"}]
     ]}')
 
-  update_menu "$CHAT" "$MSG" "$KBD"
+  update_page "$CHAT" "Расширенные" "<table>
+<tr><td>Автообновление KOX</td><td>${ICON_UPG}</td></tr>
+<tr><td>Автообновление списков</td><td>${ICON_LST}</td></tr>
+<tr><td>Уведомления KOX</td><td>${ICON_NUPG}</td></tr>
+<tr><td>Уведомления списков</td><td>${ICON_NLST}</td></tr>
+</table>" "$KBD"
 }
 
 h_backup_menu() {
@@ -1601,38 +1920,26 @@ h_failover_settings() {
   local AUTORET="${KOX_AUTO_RETURN:-yes}"
   [ "$AUTORET" = "yes" ] && ICON_RET="✅ Вкл" || ICON_RET="❌ Выкл"
 
-  local STATUS_LINE
-  STATUS_LINE=$(bot_failover_status_line)
-  [ -n "$STATUS_LINE" ] && STATUS_LINE="
-${STATUS_LINE}"
-
-  MSG="🛡 <b>Настройки VPN-Failover</b>${STATUS_LINE}
-
-⭐ <b>Основной сервер</b>: ${PREF_REMARK}
-$([ -n "$PREF_HOST" ] && printf '<code>%s</code>\n' "$PREF_HOST")
-
-🛡 <b>Резервный сервер</b>: ${BACK_REMARK}
-$([ -n "$BACK_HOST" ] && printf '<code>%s</code>\n' "$BACK_HOST")
-
-⏱ <b>Задержка переключения</b>: <b>${FMIN} мин</b>
-Через сколько минут без VPN переключиться на резервный.
-
-🔄 <b>Автовозврат на основной</b>: ${ICON_RET}
-Когда основной сервер восстановится — вернуться на него."
-
   KBD=$(jq -cn \
     --arg ir "$ICON_RET" --arg fm "$FMIN" \
     '{"inline_keyboard":[
-      [{"text":"⭐ Выбрать основной сервер","callback_data":"pref_pick_list"}],
-      [{"text":"🛡 Выбрать резервный сервер","callback_data":"backup_pick_list"}],
-      [{"text":"🗑 Сбросить резервный","callback_data":"clear_backup"}],
-      [{"text":"🔀 Тест auto-failover","callback_data":"confirm_switch_auto"}],
-      [{"text":"⏱ Задержка: "+$fm+" мин →","callback_data":"failover_time_menu"}],
-      [{"text":("🔄 Автовозврат: "+$ir),"callback_data":"toggle_auto_return"}],
-      [{"text":"◀️ Назад","callback_data":"settings"}]
+      [{"text":"Выбрать основной","callback_data":"pref_pick_list","style":"primary"}],
+      [{"text":"Выбрать резервный","callback_data":"backup_pick_list"}],
+      [{"text":"Сбросить резервный","callback_data":"clear_backup","style":"danger"}],
+      [{"text":"Тест auto-failover","callback_data":"confirm_switch_auto"}],
+      [{"text":("Задержка: "+$fm+" мин"),"callback_data":"failover_time_menu"}],
+      [{"text":("Автовозврат: "+$ir),"callback_data":"toggle_auto_return"}],
+      [{"text":"Назад","callback_data":"settings"}]
     ]}')
 
-  update_menu "$CHAT" "$MSG" "$KBD"
+  update_page "$CHAT" "Failover" "<table>
+<tr><td>Сейчас</td><td>$(_rich_esc "$(bot_current_server_label)")</td></tr>
+<tr><td>Основной</td><td>$(_rich_esc "$PREF_REMARK")</td></tr>
+<tr><td>Резервный</td><td>$(_rich_esc "$BACK_REMARK")</td></tr>
+<tr><td>Задержка</td><td>${FMIN} мин</td></tr>
+<tr><td>Автовозврат</td><td>${ICON_RET}</td></tr>
+</table>
+<p>Если основной молчит дольше задержки, трафик уходит на резервный.</p>" "$KBD"
 }
 
 h_failover_pick_list() {
@@ -1910,18 +2217,13 @@ h_list_cats() {
       fi
     done)
 
-  send_info "$CHAT" "📋 <b>Категории доменов KOX Shield:</b>
-
-<pre>${CATS_TEXT}</pre>
-
-✓ — загружена на роутер"
-  KBD='{"inline_keyboard":[
-    [{"text":"⚡ Загрузить все категории","callback_data":"list_load_all","style":"success"}],
-    [{"text":"◀️ Домены","callback_data":"domains_menu"}]
-  ]}'
-  update_menu "$CHAT" "📋 <b>Категории списков</b>
-
-Список отправлен выше. Загрузить все — кнопкой ниже." "$KBD"
+  CATS_TEXT=$(printf '%s' "$CATS_TEXT" | sed 's/&/\&amp;/g; s/</\&lt;/g')
+  update_page "$CHAT" "Категории" "<p>✓ уже стоит на роутере</p>
+<pre>${CATS_TEXT}</pre>" \
+    '{"inline_keyboard":[
+      [{"text":"Загрузить все","callback_data":"list_load_all","style":"success"}],
+      [{"text":"Домены","callback_data":"domains_menu"}]
+    ]}'
 }
 
 h_list_load_all() {
@@ -1953,7 +2255,7 @@ while true; do
   fi
 
   RESPONSE=$(tg_curl -m 35 \
-    "${API}/getUpdates?offset=${OFFSET}&timeout=30&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D")
+    "${API}/getUpdates?offset=${OFFSET}&timeout=30&allowed_updates=%5B%22message%22%2C%22callback_query%22%2C%22widget_query%22%5D")
 
   # Check for KOX Shield and list updates (throttled internally)
   check_kox_update
@@ -1974,22 +2276,24 @@ while true; do
     UPDATE=$(echo "$RESPONSE" | jq ".result[$i]" 2>/dev/null)
     UPDATE_ID=$(echo "$UPDATE" | jq -r '.update_id')
 
-    IS_CB=0; CB_ID=""; MSG_ID=""; USER_MSG_ID=""
-    if echo "$UPDATE" | jq -e '.callback_query' >/dev/null 2>&1; then
+    IS_CB=0; IS_WQ=0; CB_ID=""; MSG_ID=""; USER_MSG_ID=""
+    if echo "$UPDATE" | jq -e '.widget_query' >/dev/null 2>&1; then
+      CB_ID=$(echo "$UPDATE"  | jq -r '.widget_query.id')
+      FROM_ID=$(echo "$UPDATE" | jq -r '.widget_query.from.id')
+      CHAT_ID=$(echo "$UPDATE" | jq -r '.widget_query.chat.id // ""')
+      MSG_ID=$(echo "$UPDATE" | jq -r '.widget_query.message_id // ""')
+      TEXT=$(echo "$UPDATE"   | jq -r '.widget_query.data // ""')
+      IS_WQ=1
+      [ -n "$MSG_ID" ] && widget_save "$MSG_ID"
+    elif echo "$UPDATE" | jq -e '.callback_query' >/dev/null 2>&1; then
       CB_ID=$(echo "$UPDATE"   | jq -r '.callback_query.id')
       FROM_ID=$(echo "$UPDATE" | jq -r '.callback_query.from.id')
       CHAT_ID=$(echo "$UPDATE" | jq -r '.callback_query.message.chat.id')
       MSG_ID=$(echo "$UPDATE"  | jq -r '.callback_query.message.message_id')
       TEXT=$(echo "$UPDATE"    | jq -r '.callback_query.data // ""')
       IS_CB=1
-      # Update sticky only if callback came from the current sticky message
-      # (or no sticky exists yet).  Callbacks from notification messages must
-      # NOT override the sticky or future update_menu calls will edit the
-      # wrong message instead of the main menu.
-      _CUR_STICKY=$(sticky_load)
-      if [ -z "$_CUR_STICKY" ] || [ "$MSG_ID" = "$_CUR_STICKY" ]; then
-        sticky_save "$MSG_ID"
-      fi
+      # Меняем то сообщение, по которому нажали, а не карточку выше по чату.
+      [ -n "$MSG_ID" ] && widget_save "$MSG_ID"
     elif echo "$UPDATE" | jq -e '.message' >/dev/null 2>&1; then
       FROM_ID=$(echo "$UPDATE"    | jq -r '.message.from.id')
       CHAT_ID=$(echo "$UPDATE"    | jq -r '.message.chat.id')
@@ -1999,10 +2303,13 @@ while true; do
       i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
     fi
 
-    log "From=$FROM_ID CB=$IS_CB '$(printf '%s' "$TEXT" | cut -c1-40)'"
+    log "From=$FROM_ID CB=$IS_CB mid=${MSG_ID:-—} '$(printf '%s' "$TEXT" | cut -c1-40)'"
 
     # ── No admin: respond to everyone with their ID ────────────────────
     if [ -z "$ADMIN_ID" ]; then
+      if [ "$IS_WQ" = "1" ]; then
+        api_call "answerWidgetQuery" "$(jq -cn --arg i "$CB_ID" '{widget_query_id:$i,data:"denied"}')" >/dev/null
+      fi
       [ "$IS_CB" = "1" ] && answer_cb "$CB_ID" "Настройте администратора"
       # Delete user message for clean chat
       [ -n "$USER_MSG_ID" ] && delete_msg "$CHAT_ID" "$USER_MSG_ID"
@@ -2022,7 +2329,19 @@ while true; do
     # ── Admin-only ────────────────────────────────────────────────────────
     if [ "$FROM_ID" != "$ADMIN_ID" ]; then
       log "Ignored non-admin $FROM_ID"
+      if [ "$IS_WQ" = "1" ]; then
+        api_call "answerWidgetQuery" "$(jq -cn --arg i "$CB_ID" '{widget_query_id:$i,data:"denied"}')" >/dev/null
+      fi
       i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
+    fi
+
+    # Виджету нужно ответить сразу, долгую работу делаем после.
+    if [ "$IS_WQ" = "1" ]; then
+      api_call "answerWidgetQuery" "$(jq -cn --arg i "$CB_ID" '{widget_query_id:$i,data:"ok"}')" >/dev/null
+      if [ "$TEXT" = "status" ] || [ "$TEXT" = "ping" ]; then
+        widget_refresh "$CHAT_ID"
+        i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
+      fi
     fi
 
     # ── ACK callback ──────────────────────────────────────────────────────
@@ -2058,22 +2377,16 @@ while true; do
       # Navigation — /start always sends a FRESH message (clears stale sticky)
       /start)
         sticky_clear
-        update_menu "$CHAT_ID" \
-          "🔑 <b>KOX Shield — управление роутером</b>
-<i>v${KOX_VERSION}</i>
-
-Выберите действие:" "$(main_keyboard)"
+        h_widget_home "$CHAT_ID" fresh
         ;;
       /menu|menu)
-        update_menu "$CHAT_ID" \
-          "🔑 <b>KOX Shield — управление роутером</b>
-<i>v${KOX_VERSION}</i>
-
-Выберите действие:" "$(main_keyboard)"
+        rm -f "$WAIT_FILE"
+        h_widget_home "$CHAT_ID"
         ;;
 
       # Info
-      status|/status)    h_status       "$CHAT_ID" ;;
+      status)            h_widget_home  "$CHAT_ID" ;;
+      status_full|/status) h_status     "$CHAT_ID" ;;
       server|/server)    h_servers_menu "$CHAT_ID" ;;
       servers_menu)      h_servers_menu "$CHAT_ID" ;;
       switch_list)       h_switch_list  "$CHAT_ID" ;;
@@ -2166,9 +2479,15 @@ Xray + Hysteria2 (если активен) — перерыв ~2–3 сек." \
 
       # Submenus
       domains_menu)
-        update_menu "$CHAT_ID" "📋 <b>Управление доменами и IP</b>" "$(domains_keyboard)" ;;
+        update_page "$CHAT_ID" "Домены" "" "$(domains_keyboard)" ;;
       tools_menu)
-        update_menu "$CHAT_ID" "🛠 <b>Инструменты</b>" "$(tools_keyboard)" ;;
+        update_page "$CHAT_ID" "Инструменты" "" "$(tools_keyboard)" ;;
+      more_menu)
+        update_page "$CHAT_ID" "Ещё" "" \
+          '{"inline_keyboard":[
+            [{"text":"Статус","callback_data":"status_full","style":"primary"},{"text":"Настройки","callback_data":"settings"}],
+            [{"text":"Инструменты","callback_data":"tools_menu"},{"text":"Помощь","callback_data":"help"}]
+          ]}' ;;
 
       # Settings screen
       /settings|settings)    h_settings          "$CHAT_ID" ;;
@@ -2340,11 +2659,7 @@ Xray перезапустится через несколько секунд." ;
       # "Back to menu" from confirm/prompt screens
       menu)
         rm -f "$WAIT_FILE"
-        update_menu "$CHAT_ID" \
-          "🔑 <b>KOX Shield — управление роутером</b>
-<i>v${KOX_VERSION}</i>
-
-Выберите действие:" "$(main_keyboard)"
+        h_widget_home "$CHAT_ID"
         ;;
 
       *)
