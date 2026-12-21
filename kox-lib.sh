@@ -293,8 +293,8 @@ kox_install_nat_script() {
 
 # Есть ли REDIRECT на 10808 в XRAY_REDIRECT (иначе WiFi-клиенты без VPN).
 kox_nat_redirect_ok() {
-  iptables -t nat -L XRAY_REDIRECT -n 2>/dev/null | grep -q 'redir ports 10808' \
-    && iptables -t nat -C PREROUTING -i br0 -p tcp -j XRAY_REDIRECT >/dev/null 2>&1
+  iptables -w -t nat -L XRAY_REDIRECT -n 2>/dev/null | grep -q 'redir ports 10808' \
+    && iptables -w -t nat -C PREROUTING -i br0 -p tcp -j XRAY_REDIRECT >/dev/null 2>&1
 }
 
 # switch-auto включён? (0 или >=999 = выкл)
@@ -302,7 +302,7 @@ kox_failover_enabled() {
   _fm="${1:-}"
   if [ -z "$_fm" ] && [ -f /opt/etc/xray/kox.conf ]; then
     # shellcheck disable=SC1091
-    . /opt/etc/xray/kox.conf 2>/dev/null
+    kox_conf_load /opt/etc/xray/kox.conf 2>/dev/null
     _fm="${KOX_FAILOVER_MINUTES:-10}"
   fi
   _fm="${_fm:-10}"
@@ -664,28 +664,53 @@ kox_config_insert_line() {
   kox_config_commit "$_tmp" "$_file"
 }
 
-# Безопасная запись kox.conf (без sed-инъекций)
-kox_conf_set() {
-  _k="$1"
-  _v="$2"
-  _f="${3:-/opt/etc/xray/kox.conf}"
-  [ -n "$_k" ] || return 1
-  if [ ! -f "$_f" ]; then
-    printf '%s="%s"\n' "$_k" "$_v" > "$_f"
-  elif grep -q "^${_k}=" "$_f" 2>/dev/null; then
-    _tmp="/tmp/kox-conf-set.$$"
-    while IFS= read -r _line; do
-      case "$_line" in
-        "${_k}="*) printf '%s="%s"\n' "$_k" "$_v" ;;
-        *) printf '%s\n' "$_line" ;;
-      esac
-    done < "$_f" > "$_tmp" && mv "$_tmp" "$_f"
-  else
-    printf '%s="%s"\n' "$_k" "$_v" >> "$_f"
-  fi
+# kox.conf is data. Never source it or evaluate values as shell expressions.
+kox_conf_key() {
+  case "$1" in
+    KOX_SERVER|KOX_PORT|KOX_UUID|KOX_SNI|KOX_FLOW|KOX_SUB_URL|KOX_PROTO|KOX_INSTALLED|\
+    KOX_ADMIN_ID|KOX_BOT_TOKEN|KOX_BOT_RICH|KOX_AUTO_LIST_UPDATE|KOX_AUTO_RETURN|KOX_AUTO_UPGRADE|\
+    KOX_BACKUP_HOST|KOX_BACKUP_PORT|KOX_BACKUP_REMARK|KOX_PREFERRED_HOST|KOX_PREFERRED_PORT|KOX_PREFERRED_REMARK|\
+    KOX_LIST_NOTIFY|KOX_LIST_NOTIFY_SKIP_UNTIL|KOX_UPGRADE_NOTIFY|KOX_UPGRADE_NOTIFY_SKIP_UNTIL|\
+    KOX_FAILOVER_MINUTES|KOX_SWITCH_COOLDOWN|KOX_FD_WARN|KOX_FD_RESTART_COOLDOWN|KOX_ACC_STALE_MINUTES|\
+    KOX_BYPASS_SUB_INTERVAL|KOX_GAME_TCP_PORTS|KOX_RELAY_HOST) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
-kox_hysteria_write_conf() {
+kox_conf_load() {
+  local line key value
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in KOX_*=*) ;; *) continue ;; esac
+    key=${line%%=*}
+    kox_conf_key "$key" || continue
+    value=${line#*=}
+    case "$value" in
+      \"*\") value=${value#\"}; value=${value%\"} ;;
+      \'*\') value=${value#\'}; value=${value%\'} ;;
+    esac
+    IFS= read -r "$key" <<VALUE
+$value
+VALUE
+  done < "$1"
+  return 0
+}
+
+kox_conf_set() (
+  umask 077
+  key=$1; value=$2; file=${3:-/opt/etc/xray/kox.conf}
+  kox_conf_key "$key" || exit 1
+  case "$value" in *'
+'*|*"$(printf '\r')"*) exit 1 ;; esac
+  tmp=$(mktemp "$file.new.XXXXXX") || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  if [ -f "$file" ]; then
+    awk -v key="$key=" 'index($0,key)!=1' "$file" > "$tmp" || exit 1
+  fi
+  printf '%s="%s"\n' "$key" "$value" >>"$tmp" && mv "$tmp" "$file"
+)
+
+kox_hysteria_write_conf() (
+  umask 077
   _uri="$1"
   _hconf="${2:-${HYSTERIA_CONF:-/opt/etc/hysteria/client.yaml}}"
   _hport="${3:-${HYSTERIA_SOCKS_PORT:-11888}}"
@@ -696,9 +721,16 @@ kox_hysteria_write_conf() {
   _obfs=$(uri_qparam "$_uri" obfs)
   _obfsp=$(uri_qparam "$_uri" obfs-password)
   _insec=$(uri_qparam "$_uri" insecure)
-  mkdir -p "$(dirname "$_hconf")"
+  mkdir -p "$(dirname "$_hconf")" || exit 1
+  stage=$(mktemp "$_hconf.new.XXXXXX") || exit 1
+  trap 'rm -f "$stage"' EXIT
+  case "$_obfs" in ""|salamander) ;; *) exit 1 ;; esac
+  _server=$(printf '%s:%s' "$_host" "$_port" | jq -Rs .) || exit 1
+  _auth=$(printf '%s' "$_auth" | jq -Rs .) || exit 1
+  if [ -n "$_sni" ]; then _sni=$(printf '%s' "$_sni" | jq -Rs .) || exit 1; fi
+  _obfsp=$(printf '%s' "$_obfsp" | jq -Rs .) || exit 1
   {
-    printf 'server: %s:%s\n' "$_host" "$_port"
+    printf 'server: %s\n' "$_server"
     printf 'auth: %s\n' "$_auth"
     printf 'tls:\n'
     [ -n "$_sni" ] && printf '  sni: %s\n' "$_sni"
@@ -712,8 +744,8 @@ kox_hysteria_write_conf() {
     if [ -n "$_wan" ]; then
       printf 'quic:\n  sockopts:\n    bindInterface: %s\n' "$_wan"
     fi
-  } > "$_hconf"
-}
+  } > "$stage" && mv "$stage" "$_hconf"
+)
 
 # IPv4 WAN (eth3 и т.п.). Без bindInterface hysteria садится на [::]
 # и на Keenetic часто падает: sendto network is unreachable.
@@ -743,7 +775,7 @@ kox_show_server_info() {
   _conf="${2:-/opt/etc/xray/config.json}"
   if [ -f "$_koxconf" ]; then
     # shellcheck disable=SC1090
-    . "$_koxconf" 2>/dev/null
+    kox_conf_load "$_koxconf" 2>/dev/null
   fi
   _proto="${KOX_PROTO:-vless}"
   _srv="${KOX_SERVER:-}"
@@ -792,7 +824,7 @@ kox_bypass_ips_collect() {
   : > "$_seen"
   if [ -f /opt/etc/xray/kox.conf ]; then
     # shellcheck disable=SC1091
-    . /opt/etc/xray/kox.conf 2>/dev/null
+    kox_conf_load /opt/etc/xray/kox.conf 2>/dev/null
   fi
   kox_bypass_collect_add "${KOX_SERVER:-}" "$_seen"
   kox_bypass_collect_add "${KOX_BACKUP_HOST:-}" "$_seen"
@@ -840,7 +872,7 @@ kox_bypass_sync_subscription() {
   _force="${1:-}"
   if [ -f /opt/etc/xray/kox.conf ]; then
     # shellcheck disable=SC1091
-    . /opt/etc/xray/kox.conf 2>/dev/null
+    kox_conf_load /opt/etc/xray/kox.conf 2>/dev/null
   fi
   [ -n "${KOX_SUB_URL:-}" ] || return 1
   if [ "$_force" != "force" ]; then
@@ -1039,3 +1071,115 @@ kox_bypass_ip_del() {
   kox_bypass_refresh
   return 0
 }
+
+# One writer per router. Child CLI calls inherit the lease. A daemon with an
+# inherited environment cannot reuse the lease once its owner has exited.
+kox_guard_begin() {
+  local dir owner
+  dir=/tmp/kox-control.lock
+  owner=$(readlink "$dir" 2>/dev/null || :)
+  case "$owner" in
+    '') ;;
+    *[!0-9]*) return 1 ;;
+    *)
+      if kill -0 "$owner" 2>/dev/null; then
+        [ "$owner" = "${KOX_CONTROL_OWNER:-}" ] && return 0
+        return 1
+      fi
+      # Serialize stale-lock cleanup, then compete for a new atomic link.
+      mkdir "$dir.reap" 2>/dev/null || return 1
+      if [ "$(readlink "$dir" 2>/dev/null)" = "$owner" ]; then rm -f "$dir"; fi
+      rmdir "$dir.reap" || return 1 ;;
+  esac
+  ln -s "$$" "$dir" 2>/dev/null || return 1
+  KOX_CONTROL_OWNER=$$
+  export KOX_CONTROL_OWNER
+}
+kox_guard_end() {
+  if [ "${KOX_CONTROL_OWNER:-}" = "$$" ] && [ "$(readlink /tmp/kox-control.lock 2>/dev/null)" = "$$" ]; then
+    rm -f /tmp/kox-control.lock
+    unset KOX_CONTROL_OWNER
+  fi
+}
+
+# Migrate only the known legacy KOX init line. Never source user settings.
+kox_secure_hysteria_init() (
+  file=${1:-/opt/etc/init.d/S25hysteria}
+  [ -f "$file" ] || exit 0
+  [ ! -L "$file" ] || exit 1
+  old='[ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null'
+  grep -Fxq "$old" "$file" || exit 0
+  umask 077
+  out=$(mktemp "$file.XXXXXX") || exit 1
+  trap 'rm -f "$out"' EXIT
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = "$old" ]; then
+      cat <<'SAFE'
+KOX_PROTO=$(sed -n 's/^KOX_PROTO="\{0,1\}\([a-z0-9]*\)"\{0,1\}$/\1/p' "$KOXCONF" | tail -1)
+SAFE
+    else
+      printf '%s\n' "$line"
+    fi || exit 1
+  done < "$file" > "$out" || exit 1
+  "${KOX_CHECK_SHELL:-/opt/bin/sh}" -n "$out" && chmod 700 "$out" && mv -f "$out" "$file"
+)
+
+# Use the dedicated Xray inbound when available. A selective route cannot
+# establish that an arbitrary test site traversed the VPN.
+kox_vpn_probe() (
+  port=10812
+  if ! jq -e '.inbounds[] | select(.tag=="kox-dns-vpn" and .port==10812 and .listen=="127.0.0.1")' /opt/etc/xray/config.json >/dev/null 2>&1; then
+    jq -e '.outbounds[]|select(.tag=="kox-proxy" and .protocol=="socks" and .settings.servers[0].address=="127.0.0.1" and .settings.servers[0].port==11888)' /opt/etc/xray/config.json >/dev/null 2>&1 || exit 2
+    port=11888
+  fi
+  for site in https://api.telegram.org/ https://github.com/ https://www.wikipedia.org/; do
+    /opt/bin/curl -q --noproxy '' --proxy "socks5h://127.0.0.1:$port" --cacert /opt/etc/ssl/cert.pem -fsI --max-time 5 "$site" >/dev/null 2>&1 && exit 0
+  done
+  exit 1
+)
+
+kox_private_chat() {
+  case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+  [ "$1" = "$2" ] && [ "$3" = private ]
+}
+
+kox_dns_probe() (
+  /opt/sbin/kox-dnsd health "$1" && exit 0
+  [ "$?" = 2 ] || exit 1
+  # The .38 binary predates health.
+  /opt/sbin/kox-dnsd test "$1" github.com wikipedia.org
+)
+
+kox_doctor() (
+  rc=0
+  check() {
+    label=$1; shift
+    if "$@" >/dev/null 2>&1; then echo "OK  $label"; else echo "СБОЙ  $label"; rc=1; fi
+  }
+  echo "KOX  ${KOX_VERSION:-локальная проверка}"
+  if [ -f /tmp/kox-vpn-off ]; then
+    echo "VPN выключен владельцем"
+  else
+    check "Xray" pgrep -x xray
+    check "Перехват трафика IPv4" kox_nat_redirect_ok
+    if kox_vpn_probe; then echo "OK  HTTPS через VPN"
+    elif [ "$?" = 2 ]; then echo "Нет отдельного порта для проверки VPN"; rc=1
+    else echo "СБОЙ  HTTPS через VPN"; rc=1; fi
+  fi
+  case "$(cat /opt/etc/kox-dns/mode 2>/dev/null)" in
+    off|'') echo "KOX DNS выключен или не установлен" ;;
+    *) check "DNS роутера" kox_dns_probe 127.0.0.1:53
+       check "KOX DNS" kox_dns_probe 127.0.0.1:5053
+       check "DNS основной сети IPv4" iptables -w -t nat -C PREROUTING -j KOX_DNS_LAN
+       check "DNS исходящих запросов" iptables -w -t nat -C OUTPUT -j KOX_DNS_OUT
+       check "Ограничение DNS" iptables -w -C OUTPUT -j KOX_DNS_GUARD ;;
+  esac
+  if ip -6 route show 2>/dev/null | grep -q '^default'; then
+    echo "Внимание! Есть маршрут IPv6 вне правил IPv4"
+  else echo "Маршрут IPv6 по умолчанию не обнаружен"; fi
+  if [ -e /tmp/kox-bot.lock ]; then
+    check "Telegram-бот" /opt/etc/init.d/S90kox-bot status
+  else echo "Telegram-бот не запущен"; fi
+  if [ -e /opt/var/lib/kox-update/pending ]; then echo "Обновление не завершено"; rc=1; fi
+  exit "$rc"
+)

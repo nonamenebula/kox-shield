@@ -106,3 +106,19 @@ func TestInvalidReplies(t *testing.T) {
 		t.Fatal("wrong name")
 	}
 }
+
+func TestHealthQuorum(t *testing.T) {
+	for _, tc := range []struct {
+		ok   map[string]bool
+		want bool
+	}{
+		{map[string]bool{"wikipedia.org": true, "github.com": true}, true},
+		{map[string]bool{"youtube.com": true}, false},
+		{nil, false},
+	} {
+		got := healthy("", func(_, name string, udp bool) bool { return udp || tc.ok[name] })
+		if got != tc.want {
+			t.Fatal(tc)
+		}
+	}
+}

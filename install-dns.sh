@@ -12,7 +12,7 @@ base=${1:-https://kox.nonamenebula.ru/static/kox-shield}
 get() {
  case "$base" in
   https://*)
-    for url in "$base/$1" "https://github.com/nonamenebula/kox-shield/releases/download/v2026.12.22.38/${1##*/}"; do
+    for url in "$base/$1" "https://github.com/nonamenebula/kox-shield/releases/download/v2026.12.22.39/${1##*/}"; do
       if curl --proto '=https' --proto-redir '=https' --cacert /opt/etc/ssl/cert.pem -fsSL --max-time 100 "$url" -o "$stage/${1##*/}" &&
           [ "$(sha256sum "$stage/${1##*/}" | cut -d' ' -f1)" = "$2" ]; then return 0; fi
     done
@@ -22,14 +22,14 @@ get() {
  esac
 }
 case "$arch" in
-  amd64) expected=bf1985b81d5be9f2670e35a04efc72fa5ab77e1c3b7627f7ccc56449533bb00a ;;
-  arm) expected=c771339a49fe546d51815946876766039c31f9584c330d88b852ad9bb790e579 ;;
-  arm64) expected=b03e70a31051755ec4d9efe1864d0948f400b3d7abf9ae6f8550d85d2d9db1b7 ;;
-  mips) expected=a10478e1eacaaf9b945c0247f47edfc1fd271383f794763ff46f8628a9d41912 ;;
-  mipsle) expected=f2ff0566d885a585aa77b2ed03c9691b91dc12dcc8362283e3f0ea8ea3051763 ;;
+  amd64) expected=a2d59324565277d5ce045d78f66ec7958e9376f9b1e17086c73425fab1d6f802 ;;
+  arm) expected=79e104a74ee227340640db7f37db925448243c014b08444261395d68811aa0b9 ;;
+  arm64) expected=095f14345ab0bab14097049339153e71e030fea20863adc91e4cf529cd39b69d ;;
+  mips) expected=35f28bc18ee37071dd358bc897a576742a34e7d38009f437dd61122f6c09d9b3 ;;
+  mipsle) expected=44935a364040152f0a8852deef67368e3fef2c5eb713e376cbb8d28ce0072df7 ;;
 esac
 get "dns/dist/kox-dnsd-$arch" "$expected"
-get kox-dns.sh 79ebd88ad8dc0318e236c6f3274dfdbd34a71e5792edb04a6b753514fff8d72a
+get kox-dns.sh 2b2f7711d649825d6e0dd838220b232d39559e1f7385dd04faa4009eaf39cbe4
 get S23kox-dns 082b1c0dfc02d515b407c0290d632494b2aeaf0ae5f5987192eb5e96102042dd
 cd "$stage"
 [ "$expected" = "$(sha256sum "kox-dnsd-$arch"|cut -d' ' -f1)" ] || exit 1
@@ -39,4 +39,4 @@ chmod 755 kox-dns.sh S23kox-dns "kox-dnsd-$arch"
 mv "kox-dnsd-$arch" /opt/sbin/kox-dnsd
 mv kox-dns.sh /opt/etc/
 mv S23kox-dns /opt/etc/init.d/
-echo "KOX DNS · 2026.12.22.38"
+echo "KOX DNS · 2026.12.22.39"

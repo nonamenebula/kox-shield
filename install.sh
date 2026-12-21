@@ -1,4 +1,5 @@
 #!/bin/sh
+umask 077
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║   KOX Shield — Installer for Keenetic Router (Entware)            ║
 # ║   https://kox.nonamenebula.ru | t.me/PrivateProxyKox           ║
@@ -17,7 +18,7 @@
 
 set -e
 
-INSTALLER_VERSION="2026.12.22.38"
+INSTALLER_VERSION="2026.12.22.39"
 
 KOX_CDN="${KOX_CDN:-https://kox.nonamenebula.ru/static/kox-shield}"
 GITHUB_RAW="https://raw.githubusercontent.com/nonamenebula/kox-shield/main"
@@ -555,7 +556,8 @@ BIN=/opt/sbin/hysteria
 HCONF=/opt/etc/hysteria/client.yaml
 KOXCONF=/opt/etc/xray/kox.conf
 LOG=/opt/var/log/hysteria.log
-[ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+umask 077
+KOX_PROTO=$(sed -n 's/^KOX_PROTO="\{0,1\}\([a-z0-9]*\)"\{0,1\}$/\1/p' "$KOXCONF" | tail -1)
 
 hy_start() {
   [ "${KOX_PROTO:-vless}" = "hysteria2" ] || { echo "hysteria: KOX_PROTO!=hysteria2 — пропуск"; return 0; }

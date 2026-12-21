@@ -1,0 +1,25 @@
+name: KOX checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: dns/go.mod
+          cache-dependency-path: dns/go.sum
+      - run: |
+          for f in *.sh S*; do sh -n "$f"; done
+          sh tests/config.sh
+          sh tests/switch.sh
+          for dir in dns update; do
+            (cd "$dir" && go test -race ./... && GOOS=linux GOARCH=mipsle GOMIPS=softfloat go vet ./...)
+          done
+          sh dns/build.sh
+          python3 update/build.py
+          git diff --exit-code -- install-dns.sh kox-cli.sh

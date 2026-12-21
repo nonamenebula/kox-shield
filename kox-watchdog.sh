@@ -1,4 +1,5 @@
 #!/bin/sh
+umask 077
 # KOX Watchdog v12
 # — перезапускает xray при падении; при сбое — switch-auto (если включён)
 # — считает минуты без VPN (KOX_FAILOVER_MINUTES, default 10; 0 или >=999 = выкл)
@@ -11,6 +12,13 @@ export PATH
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] && . "$KOX_LIB"
 
+kox_guard_begin || exit 0
+trap 'kox_guard_end' EXIT
+trap 'exit 1' INT TERM
+if [ -f /opt/var/lib/kox-update/pending ]; then
+  /opt/sbin/kox-update recover >>/opt/var/log/kox-watchdog.log 2>&1
+  exit $?
+fi
 KOXCONF="/opt/etc/xray/kox.conf"
 CONF="/opt/etc/xray/config.json"
 NAT_SCRIPT="/opt/etc/ndm/netfilter.d/99-kox-nat.sh"
@@ -94,47 +102,14 @@ kox_save_crash_log() {
   tail -25 "$ERRLOG" >> "$CRASHLOG" 2>/dev/null
 }
 
-# URI helpers + kox_conf_set + kox_hysteria_write_conf — kox-lib.sh
-
-wd_conf_set() { kox_conf_set "$1" "$2" "$KOXCONF"; }
-
-wd_hysteria_write_conf() { kox_hysteria_write_conf "$1"; }
-
 wd_hysteria_start() {
   type kox_hysteria_ensure_wan_bind >/dev/null 2>&1 && kox_hysteria_ensure_wan_bind "$HYSTERIA_CONF"
   if [ -x "$HYSTERIA_INIT" ]; then "$HYSTERIA_INIT" restart >/dev/null 2>&1
   else killall hysteria 2>/dev/null; sleep 1; "$HYSTERIA_BIN" client -c "$HYSTERIA_CONF" >> /opt/var/log/hysteria.log 2>&1 & fi
 }
-wd_hysteria_stop() { [ -x "$HYSTERIA_INIT" ] && "$HYSTERIA_INIT" stop >/dev/null 2>&1; killall hysteria 2>/dev/null; }
-
-wd_proxy_set_socks() {
-  TMP=/tmp/kox-wd-socks.json
-  jq --argjson port "$HYSTERIA_SOCKS_PORT" --arg tag "$PROXY_TAG" '
-    .outbounds = [.outbounds[] | if .tag == $tag then
-      {tag: $tag, protocol: "socks", settings: {servers: [{address: "127.0.0.1", port: ($port|tonumber)}]}}
-      else . end ]' "$CONF" > "$TMP" 2>/dev/null
-  [ -s "$TMP" ] && jq -e . "$TMP" >/dev/null 2>&1 && mv "$TMP" "$CONF" || { rm -f "$TMP"; return 1; }
-}
-
-wd_proxy_set_vless() {
-  P_ADDR="$1"; P_PORT="$2"; P_UUID="$3"; P_FLOW="$4"; P_SNI="$5"; P_PBK="$6"; P_SID="$7"; P_FP="$8"; P_SPX="$9"
-  TMP=/tmp/kox-wd-vless.json
-  jq --arg tag "$PROXY_TAG" --arg addr "$P_ADDR" --argjson port "${P_PORT:-443}" \
-     --arg uuid "$P_UUID" --arg flow "$P_FLOW" --arg sni "${P_SNI:-www.google.com}" \
-     --arg pbk "$P_PBK" --arg sid "$P_SID" --arg fp "${P_FP:-chrome}" --arg spx "${P_SPX:-/}" '
-    .outbounds = [.outbounds[] | if .tag == $tag then
-      {tag: $tag, protocol: "vless",
-       settings: {vnext: [{address: $addr, port: ($port|tonumber),
-         users: [{id: $uuid, encryption: "none", flow: $flow}]}]},
-       streamSettings: {network: "tcp", security: "reality",
-         realitySettings: {show: false, serverName: $sni, publicKey: $pbk,
-           shortId: $sid, fingerprint: $fp, spiderX: $spx}}}
-      else . end ]' "$CONF" > "$TMP" 2>/dev/null
-  [ -s "$TMP" ] && jq -e . "$TMP" >/dev/null 2>&1 && mv "$TMP" "$CONF" || { rm -f "$TMP"; return 1; }
-}
 
 # Загрузить конфиг
-[ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+[ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
 
 FAILOVER_MINUTES="${KOX_FAILOVER_MINUTES:-10}"
 AUTO_RETURN="${KOX_AUTO_RETURN:-yes}"
@@ -158,6 +133,8 @@ kox_acc_log_stale() {
 }
 
 kox_tunnel_ok() {
+  if kox_vpn_probe; then return 0
+  elif [ "$?" != 2 ]; then return 1; fi
   local HTTP
   HTTP=$(curl -s -o /dev/null -w "%{http_code}" \
     -x socks5h://127.0.0.1:10809 --max-time 6 \
@@ -201,6 +178,7 @@ kox_watchdog_switch_auto() {
 
   if [ "$SWITCH_RC" = "0" ] && [ -n "$NEW_SERVER" ]; then
     printf '%s\n' "$NOW" > "$LAST_SWITCH_FILE"
+    printf "%s" "$NOW" > /tmp/kox-last-return
     printf '0\n' > "$FAIL_COUNT_FILE"
     printf '0\n' > "$XRAY_START_FAIL_FILE"
     rm -f "$XRAY_WAS_DOWN"
@@ -393,96 +371,21 @@ CURRENT_HOST="${KOX_SERVER:-}"
 # ── 5. Проверка автовозврата на основной сервер ───────────────────────
 # Выполняем ПЕРЕД тестом туннеля чтобы работало даже когда резервный работает
 if [ "$AUTO_RETURN" = "yes" ] && [ -n "$PREF_HOST" ] && [ "$CURRENT_HOST" != "$PREF_HOST" ]; then
-  # Мы на резервном — проверяем вернулся ли основной (только pre-flight, быстро)
-  PREF_BACK=0
-  curl -s -o /dev/null -k --connect-timeout 3 --max-time 5 \
-    "https://${PREF_HOST}:${PREF_PORT}/" 2>/dev/null && PREF_BACK=1
-  [ "$PREF_BACK" = "0" ] && ping -c 1 -W 2 "$PREF_HOST" >/dev/null 2>&1 && PREF_BACK=1
-
-  if [ "$PREF_BACK" = "1" ]; then
-    log "Основной сервер ${PREF_HOST} снова доступен — переключаюсь обратно"
-    tg_notify "🔄 <b>KOX Shield — основной сервер вернулся</b>
-
-Основной сервер <b>${PREF_REMARK}</b> снова доступен.
-Переключаюсь с резервного обратно на основной..."
-
+  # Limit disruptive attempts even when ICMP is unavailable.
+  last=$(cat /tmp/kox-last-return 2>/dev/null || echo 0)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  now=$(date +%s)
+  if { [ "$now" -lt "$last" ] || [ "$((now-last))" -ge 1800 ]; } &&
+     { ping -c 1 -W 2 "$PREF_HOST" >/dev/null 2>&1 ||
+       curl -qsI --connect-timeout 3 --max-time 5 "https://${PREF_HOST}:${PREF_PORT}/" >/dev/null 2>&1; }; then
+    echo "$now" > /tmp/kox-last-return
     touch "$SWITCHING_LOCK"
-    # Найти VLESS строку для основного сервера и переключиться
-    local_sub_switch_pref() {
-      [ -z "${KOX_SUB_URL:-}" ] && return 1
-      RAW=$(curl -fsSL --max-time 10 "$KOX_SUB_URL" 2>/dev/null)
-      DECODED=$(printf '%s' "$RAW" | base64 -d 2>/dev/null || printf '%s' "$RAW")
-      # Match the preferred host across vless:// and hysteria2://|hy2://
-      VLINE=$(printf '%s\n' "$DECODED" | grep -E "$KOX_URI_GREP" | grep "@${PREF_HOST}:" | head -1)
-      [ -z "$VLINE" ] && return 1
-
-      PROTO=$(uri_proto "$VLINE")
-      PORT=$(uri_port "$VLINE"); P="${PORT:-443}"
-
-      cp "$CONF" /tmp/kox-wd-backup.json 2>/dev/null
-      cp "$KOXCONF" /tmp/kox-wd-conf-backup 2>/dev/null
-
-      if [ "$PROTO" = "hysteria2" ]; then
-        AUTH=$(uri_userinfo "$VLINE"); SNI=$(uri_qparam "$VLINE" sni)
-        wd_hysteria_write_conf "$VLINE"
-        # Set KOX_PROTO BEFORE start — S25hysteria gates on it.
-        wd_conf_set KOX_PROTO hysteria2
-        wd_hysteria_start
-        wd_proxy_set_socks || return 1
-        wd_conf_set KOX_SERVER "$PREF_HOST"
-        wd_conf_set KOX_PORT "$P"
-        wd_conf_set KOX_UUID "$AUTH"
-        [ -n "$SNI" ] && wd_conf_set KOX_SNI "$SNI"
-        wd_conf_set KOX_FLOW ""
-      else
-        UUID=$(uri_userinfo "$VLINE")
-        PARAMS=$(printf '%s' "$VLINE" | sed 's/.*?\(.*\)#.*/\1/; s/.*?\(.*\)/\1/')
-        SNI=$(printf '%s'  "$PARAMS" | grep -o 'sni=[^&]*'  | cut -d= -f2)
-        FLOW=$(printf '%s' "$PARAMS" | grep -o 'flow=[^&]*' | cut -d= -f2)
-        PBKEY=$(printf '%s' "$PARAMS"| grep -o 'pbk=[^&]*'  | cut -d= -f2)
-        SID=$(printf '%s'  "$PARAMS" | grep -o 'sid=[^&]*'  | cut -d= -f2)
-        FP=$(printf '%s'   "$PARAMS" | grep -o 'fp=[^&]*'   | cut -d= -f2)
-        SPX=$(printf '%s'  "$PARAMS" | grep -o 'spx=[^&]*'  | cut -d= -f2 | sed 's/%2[Ff]/\//g')
-        [ -z "$SPX" ] && SPX="/"
-        wd_hysteria_stop
-        wd_proxy_set_vless "$PREF_HOST" "$P" "$UUID" "$FLOW" "${SNI:-www.google.com}" "$PBKEY" "$SID" "${FP:-chrome}" "$SPX" || return 1
-        wd_conf_set KOX_PROTO vless
-        wd_conf_set KOX_SERVER "$PREF_HOST"
-        wd_conf_set KOX_PORT "$P"
-        wd_conf_set KOX_UUID "$UUID"
-        wd_conf_set KOX_SNI "${SNI:-www.google.com}"
-        wd_conf_set KOX_FLOW "$FLOW"
-      fi
-
-      kox_xray_restart
-
-      # Poll xray
-      for i in 1 2 3 4 5 6 7 8 9 10; do
-        pgrep xray >/dev/null 2>&1 && netstat -ln 2>/dev/null | grep -q ':10808 ' && break
-        sleep 1
-      done
-
-      # Test tunnel
-      for i in 1 2 3 4; do
-        HTTP=$(curl -s -o /dev/null -w "%{http_code}" \
-          -x socks5h://127.0.0.1:10809 --max-time 5 "https://api.telegram.org" 2>/dev/null)
-        case "$HTTP" in 000|"") sleep 1 ;; *) echo "$HTTP"; return 0 ;; esac
-      done
-      # Tunnel failed — restore config + kox.conf + hysteria state
-      cp /tmp/kox-wd-backup.json "$CONF" 2>/dev/null
-      cp /tmp/kox-wd-conf-backup "$KOXCONF" 2>/dev/null
-      PREV_PROTO=$(grep -m1 '^KOX_PROTO=' "$KOXCONF" 2>/dev/null | cut -d'"' -f2)
-      if [ "$PREV_PROTO" = "hysteria2" ]; then wd_hysteria_start; else wd_hysteria_stop; fi
-      kox_xray_start
-      return 1
-    }
-
-    HTTP_RET=$(local_sub_switch_pref 2>/dev/null)
+    /opt/bin/kox switch-auto --quiet --preferred >/dev/null 2>&1
     SWITCH_RC=$?
     rm -f "$SWITCHING_LOCK"
 
     if [ "$SWITCH_RC" = "0" ]; then
-      log "Автовозврат на основной сервер выполнен: $PREF_HOST (HTTP $HTTP_RET)"
+      log "Автовозврат на основной сервер выполнен: $PREF_HOST"
       printf '0\n' > "$FAIL_COUNT_FILE"
       tg_notify "✅ <b>KOX Shield — возврат на основной сервер</b>
 
@@ -494,12 +397,12 @@ VPN работает в штатном режиме."
       log "Автовозврат не удался (туннель не прошёл) — остаюсь на резервном"
       tg_notify "⚠️ <b>KOX Shield — автовозврат не удался</b>
 
-Основной сервер <b>${PREF_REMARK}</b> отвечает на ping, но VPN-туннель не прошёл.
-Остаюсь на резервном сервере. Попробую снова через минуту."
+Основной сервер <b>${PREF_REMARK}</b> не прошёл проверку подключения.
+Остаюсь на резервном сервере. Следующая попытка не раньше чем через 30 минут."
     fi
     exit 0
   else
-    log "На резервном сервере (${CURRENT_HOST}). Основной ${PREF_HOST} ещё недоступен."
+    log "На резервном сервере (${CURRENT_HOST}). Ожидаю следующей проверки основного сервера."
   fi
 fi
 

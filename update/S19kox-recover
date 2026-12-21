@@ -1,0 +1,5 @@
+#!/bin/sh
+# Early recovery before DNS, Xray, Hysteria and Telegram start.
+if [ "$1" = start ] && [ -f /opt/var/lib/kox-update/pending ]; then
+  exec /opt/sbin/kox-update boot-recover
+fi

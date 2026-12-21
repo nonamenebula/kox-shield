@@ -1,4 +1,5 @@
 #!/bin/sh
+umask 077
 # KOX Shield — ежедневное обслуживание (kox-maintenance, cron 04:05)
 PATH=/opt/sbin:/opt/bin:/sbin:/usr/sbin:/usr/bin:/bin
 export PATH
@@ -6,6 +7,9 @@ export PATH
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] && . "$KOX_LIB"
 
+kox_guard_begin || exit 0
+trap 'kox_guard_end' EXIT
+trap 'exit 1' INT TERM
 KOXCONF="/opt/etc/xray/kox.conf"
 XRAY_INIT="/opt/etc/init.d/S24xray"
 HYSTERIA_INIT="/opt/etc/init.d/S25hysteria"
@@ -35,7 +39,7 @@ hysteria_ok() {
 }
 
 ulimit -n 65535 2>/dev/null || true
-[ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+[ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
 
 rotate_log "${LOG_DIR}/xray-acc.log" 2048 512
 rotate_log "${LOG_DIR}/xray-err.log" 512 256

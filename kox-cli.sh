@@ -1,10 +1,11 @@
 #!/bin/sh
+umask 077
 # KOX Shield Management Console
 # https://kox.nonamenebula.ru | t.me/PrivateProxyKox
 PATH=/opt/sbin:/opt/bin:/sbin:/usr/sbin:/usr/bin:/bin
 export PATH
 
-KOX_VERSION="2026.12.22.38"
+KOX_VERSION="2026.12.22.39"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="$(dirname "$0")/kox-lib.sh"
@@ -141,19 +142,19 @@ kox_apply_server_uri() {
   local URI="$1"
   local HOST PORT REM
   HOST=$(uri_host "$URI"); PORT=$(uri_port "$URI"); [ -z "$PORT" ] && PORT=443
-  _kox_conf_set KOX_SERVER "$HOST"
-  _kox_conf_set KOX_PORT   "$PORT"
+  if uri_is_hy "$URI"; then kox_hysteria_write_conf "$URI" || return 1; fi
+  _kox_conf_set KOX_SERVER "$HOST" || return 1
+  _kox_conf_set KOX_PORT "$PORT" || return 1
   if uri_is_hy "$URI"; then
     local AUTH SNI
     AUTH=$(uri_userinfo "$URI"); SNI=$(uri_qparam "$URI" sni)
-    kox_hysteria_write_conf "$URI"
     # Set KOX_PROTO BEFORE starting hysteria — S25hysteria gates on it.
-    _kox_conf_set KOX_PROTO hysteria2
-    kox_hysteria_start
-    kox_proxy_set_socks
-    _kox_conf_set KOX_UUID  "$AUTH"
+    _kox_conf_set KOX_PROTO hysteria2 || return 1
+    kox_hysteria_start || return 1
+    kox_proxy_set_socks || return 1
+    _kox_conf_set KOX_UUID  "$AUTH" || return 1
     [ -n "$SNI" ] && _kox_conf_set KOX_SNI "$SNI"
-    _kox_conf_set KOX_FLOW ""
+    _kox_conf_set KOX_FLOW "" || return 1
   else
     local UUID PARAMS SNI FLOW PBK SID FP SPX
     UUID=$(uri_userinfo "$URI")
@@ -166,11 +167,11 @@ kox_apply_server_uri() {
     SPX=$(kox_decode_remark "$(printf '%s' "$PARAMS" | grep -o 'spx=[^&]*' | cut -d= -f2)")
     [ -z "$SPX" ] && SPX="/"
     kox_hysteria_stop
-    kox_proxy_set_vless "$HOST" "$PORT" "$UUID" "$FLOW" "$SNI" "$PBK" "$SID" "$FP" "$SPX"
-    _kox_conf_set KOX_PROTO vless
-    _kox_conf_set KOX_UUID "$UUID"
-    _kox_conf_set KOX_SNI  "${SNI:-www.google.com}"
-    _kox_conf_set KOX_FLOW "$FLOW"
+    kox_proxy_set_vless "$HOST" "$PORT" "$UUID" "$FLOW" "$SNI" "$PBK" "$SID" "$FP" "$SPX" || return 1
+    _kox_conf_set KOX_PROTO vless || return 1
+    _kox_conf_set KOX_UUID "$UUID" || return 1
+    _kox_conf_set KOX_SNI  "${SNI:-www.google.com}" || return 1
+    _kox_conf_set KOX_FLOW "$FLOW" || return 1
   fi
   kox_bypass_ips_sync_auto 2>/dev/null || true
   kox_sync_bypass_routing "$CONF" 2>/dev/null || true
@@ -391,7 +392,8 @@ BIN=/opt/sbin/hysteria
 HCONF=/opt/etc/hysteria/client.yaml
 KOXCONF=/opt/etc/xray/kox.conf
 LOG=/opt/var/log/hysteria.log
-[ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+umask 077
+KOX_PROTO=$(sed -n 's/^KOX_PROTO="\{0,1\}\([a-z0-9]*\)"\{0,1\}$/\1/p' "$KOXCONF" | tail -1)
 hy_start() {
   [ "${KOX_PROTO:-vless}" = "hysteria2" ] || { echo "hysteria: KOX_PROTO!=hysteria2 — пропуск"; return 0; }
   [ -x "$BIN" ]   || { echo "hysteria: бинарник отсутствует"; return 1; }
@@ -450,7 +452,7 @@ kox_dns_update() (
   trap 'rm -rf "$tmp"' EXIT
   for url in "https://kox.nonamenebula.ru/static/kox-shield/install-dns.sh" "https://github.com/nonamenebula/kox-shield/releases/download/v$KOX_VERSION/install-dns.sh"; do
     if /opt/bin/curl --proto '=https' --proto-redir '=https' --cacert /opt/etc/ssl/cert.pem -fsSL --max-time 25 "$url" -o "$tmp/install" &&
-       [ "$(sha256sum "$tmp/install" | cut -d' ' -f1)" = "e541fad3569df1d897ffe5606efd17239b249e89a1259f42189451e4516f2e15" ]; then
+       [ "$(sha256sum "$tmp/install" | cut -d' ' -f1)" = "fa44824566fb8c1f33a02752e760e158ee02119ca6a7de8ea5635b83c18b38b8" ]; then
       oldsha=$(sha256sum /opt/sbin/kox-dnsd 2>/dev/null | cut -d' ' -f1)
       sh "$tmp/install" || exit 1
       if [ -n "$oldsha" ] && [ "$prior" != off ] && [ "$prior" != new ] &&
@@ -495,8 +497,7 @@ kox_upgrade_post() {
     printf 'KOX_FAILOVER_MINUTES="10"\n' >> "$KOXCONF"
     ok "KOX_FAILOVER_MINUTES=10 (авто-переключение при сбое VPN; 0 или 999 = выкл)"
   fi
-  kox_upgrade_components 2>/dev/null || true
-  kox_install_hysteria 2>/dev/null || true
+  # Package-manager upgrades are independent from a KOX release.
   if type kox_bypass_sync_subscription >/dev/null 2>&1; then
     if kox_bypass_sync_subscription force; then
       kox_bypass_refresh no-reload 2>/dev/null || true
@@ -510,6 +511,7 @@ kox_upgrade_post() {
       warn "Новый Xray не принял конфиг — работающий процесс не трогал"
     fi
   fi
+  kox_bootstrap_updater || warn "Модуль проверки обновлений недоступен"
   kox_dns_update auto || warn "Модуль DNS не обновлён. Проверьте kox dns status"
 }
 
@@ -538,6 +540,7 @@ kox_banner() {
 kox_help() {
   echo "  kox dns install|auto|status|test|direct|vpn|restore — защищённый DNS"
   printf " ${W}Команды KOX Shield:${N}\n\n"
+  echo "  kox doctor           — диагностика VPN, DNS и бота"
   printf "  ${G}kox status${N}           — статус Xray и туннеля\n"
   printf "  ${G}kox on${N}               — включить VPN (iptables)\n"
   printf "  ${G}kox off${N}              — выключить VPN (iptables)\n"
@@ -593,7 +596,7 @@ kox_help() {
 }
 
 load_conf() {
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
 }
 
 kox_status() {
@@ -699,13 +702,7 @@ kox_on() {
 }
 
 kox_fix_nat() {
-  info "Обновляю NAT-скрипт (QUIC + UDP TPROXY)..."
-  if kox_install_nat_script; then
-    ok "99-kox-nat.sh установлен"
-  else
-    fail "Не удалось загрузить 99-kox-nat.sh"
-    return 1
-  fi
+  [ -s /opt/etc/ndm/netfilter.d/99-kox-nat.sh ] || { fail "Нет локального NAT-скрипта"; return 1; }
   if kox_apply_nat_rules; then
     kox_bypass_ips_sync_auto 2>/dev/null || true
     kox_sync_bypass_routing "$CONF" 2>/dev/null || true
@@ -1531,16 +1528,7 @@ kox_bot_setup() {
   printf "\n"
 
   # Save token to kox.conf
-  _conf_set() {
-    local KEY="$1" VAL="$2"
-    if [ ! -f "$KOXCONF" ]; then
-      printf '%s="%s"\n' "$KEY" "$VAL" > "$KOXCONF"
-    elif grep -q "^${KEY}=" "$KOXCONF"; then
-      sed -i "s|^${KEY}=.*|${KEY}=\"${VAL}\"|" "$KOXCONF"
-    else
-      printf '\n%s="%s"\n' "$KEY" "$VAL" >> "$KOXCONF"
-    fi
-  }
+  _conf_set() { kox_conf_set "$1" "$2" "$KOXCONF"; }
   _conf_set "KOX_BOT_TOKEN" "$INPUT_TOKEN"
 
   # ── Шаг 2: Ваш Telegram ID ──────────────────────────────────────
@@ -1963,6 +1951,42 @@ kox_list_update() {
   kox_reload_config && ok "Xray перезапущен" || fail "Ошибка перезапуска"
 }
 
+# Trust anchor for the initial verifier. Never execute an unverified download.
+kox_bootstrap_updater() (
+  kox_secure_hysteria_init || exit 1
+  set -eu
+  umask 077
+  case "$(opkg print-architecture | awk '/^arch (mips|arm|aarch64|x64)/ {print $2;exit}')" in
+    mipsel*) arch=mipsle ;; mips*) arch=mips ;; aarch64*) arch=arm64 ;;
+    armv7*) arch=arm ;; x64*) arch=amd64 ;; *) exit 1 ;;
+  esac
+  case "$arch" in
+  amd64) pinned=9cb60a00cb3cb0f914fa1218b7c8cb9ab2676f3c670ebb3f66fdef13a0ac63d6 ;;
+  arm) pinned=a705f3a9ee4af4d52bba905c6fcafe0913120fcb4a9d4b0f86efc6e969b51887 ;;
+  arm64) pinned=8db05e69fd02739ef9245208a3cfd5c911a861661635ca3ef6977a7d146546c3 ;;
+  mips) pinned=59e9fa98be5d004ca5b74656967e482c98184de1512d93b7a17b378bdffd60ce ;;
+  mipsle) pinned=d631e39a7794b3ef03b933c51ade8a87551540d8611a7759c74e84b0bc38a66e ;;
+  esac
+  recovery_sha=fb688f4230505c8afdd6ea0f64670c2d18c4aa55e8413c72484b15b2700c04a6
+  base="https://kox.nonamenebula.ru/static/kox-shield/releases/$KOX_VERSION"
+  mirror="https://github.com/nonamenebula/kox-shield/releases/download/v$KOX_VERSION"
+  tmp=$(mktemp -d /opt/tmp/kox-updater.XXXXXX)
+  trap 'rm -rf "$tmp"' EXIT
+  pinned_file() {
+    [ "$(sha256sum "$2" 2>/dev/null | cut -d' ' -f1)" != "$3" ] || return 0
+    for url in "$base/$1" "$mirror/$1"; do
+      if /opt/bin/curl --proto '=https' --proto-redir '=https' --cacert /opt/etc/ssl/cert.pem -fsSL --max-time 45 "$url" -o "$tmp/blob" &&
+          [ "$(sha256sum "$tmp/blob"|cut -d' ' -f1)" = "$3" ]; then
+        chmod 700 "$tmp/blob" && mv "$tmp/blob" "$2" || exit 1
+        return 0
+      fi
+    done
+    return 1
+  }
+  pinned_file "kox-update-$arch" /opt/sbin/kox-update "$pinned" || exit 1
+  pinned_file S19kox-recover /opt/etc/init.d/S19kox-recover "$recovery_sha" || exit 1
+)
+
 kox_upgrade() {
   FORCE="${1:-}"
   info "Проверяю обновления KOX Shield..."
@@ -1974,7 +1998,7 @@ kox_upgrade() {
   fi
   rm -f "$_ver_tmp"
 
-  if [ -z "$REMOTE_VERSION" ] || ! printf '%s' "$REMOTE_VERSION" | grep -qE '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}'; then
+  if [ -z "$REMOTE_VERSION" ] || ! printf '%s' "$REMOTE_VERSION" | grep -qE '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2,6}$'; then
     fail "Не удалось получить версию (GitHub / зеркало KOX)"
     info "Проверьте подключение к интернету"
     return 1
@@ -2044,133 +2068,19 @@ kox_upgrade() {
     fi
   fi
 
-  info "Загружаю обновление (CDN → GitHub)..."
-  kox_ensure_https_tools 2>/dev/null
-
-  # Backup current scripts
-  cp /opt/bin/kox     /opt/bin/kox.backup     2>/dev/null || true
-  cp /opt/bin/kox-bot /opt/bin/kox-bot.backup 2>/dev/null || true
-
-  FAIL=0
-
-  # kox-cli.sh → /opt/bin/kox
-  info "  kox-cli.sh..."
-  if kox_fetch_repo_upgrade "kox-cli.sh" /tmp/kox-upgrade-cli \
-      && [ -s /tmp/kox-upgrade-cli ]; then
-    chmod +x /tmp/kox-upgrade-cli
-    mv /tmp/kox-upgrade-cli /opt/bin/kox
-    ok "kox (консоль) обновлён"
-  else
-    fail "Ошибка загрузки kox-cli.sh — восстанавливаю backup"
-    mv /opt/bin/kox.backup /opt/bin/kox 2>/dev/null || true
-    FAIL=1
+  # Only the pre-installed updater may activate release files.
+  if ! kox_bootstrap_updater; then
+    fail "Нет проверенного модуля обновления. Установка остановлена."
+    return 1
   fi
-
-  # kox-bot.sh → /opt/bin/kox-bot
-  info "  kox-bot.sh..."
-  if kox_fetch_repo_upgrade "kox-bot.sh" /tmp/kox-upgrade-bot \
-      && [ -s /tmp/kox-upgrade-bot ]; then
-    chmod +x /tmp/kox-upgrade-bot
-    mv /tmp/kox-upgrade-bot /opt/bin/kox-bot
-    ok "kox-bot обновлён"
-  else
-    warn "Ошибка загрузки kox-bot.sh"
+  kox_guard_begin || { warn "KOX занят, повторите позже"; return 1; }
+  trap 'kox_guard_end' EXIT
+  trap 'exit 1' INT TERM
+  if ! /opt/sbin/kox-update apply "$REMOTE_VERSION"; then
+    fail "Обновление не завершено. Проверьте kox status и kox dns status."
+    return 1
   fi
-
-  # S90kox-bot → /opt/etc/init.d/S90kox-bot
-  info "  S90kox-bot..."
-  if kox_fetch_repo_upgrade "S90kox-bot" /tmp/kox-upgrade-init \
-      && [ -s /tmp/kox-upgrade-init ]; then
-    chmod +x /tmp/kox-upgrade-init
-    mv /tmp/kox-upgrade-init "$BOT_INIT"
-    ok "S90kox-bot обновлён"
-  fi
-
-  # kox-watchdog.sh → /opt/etc/kox-watchdog.sh
-  info "  kox-watchdog.sh..."
-  if kox_fetch_repo_upgrade "kox-watchdog.sh" /tmp/kox-upgrade-wd \
-      && [ -s /tmp/kox-upgrade-wd ]; then
-    chmod +x /tmp/kox-upgrade-wd
-    mv /tmp/kox-upgrade-wd /opt/etc/kox-watchdog.sh
-    ok "Watchdog обновлён (/opt/etc/kox-watchdog.sh)"
-  else
-    warn "Не удалось загрузить kox-watchdog.sh"
-  fi
-
-  # kox-lib.sh → /opt/etc/kox-lib.sh
-  info "  kox-lib.sh..."
-  if kox_fetch_repo_upgrade "kox-lib.sh" /tmp/kox-upgrade-lib \
-      && [ -s /tmp/kox-upgrade-lib ]; then
-    chmod +x /tmp/kox-upgrade-lib
-    mv /tmp/kox-upgrade-lib /opt/etc/kox-lib.sh
-    ok "kox-lib обновлён (/opt/etc/kox-lib.sh)"
-  else
-    warn "Не удалось загрузить kox-lib.sh"
-  fi
-
-  # kox-maintenance.sh → /opt/etc/kox-maintenance.sh
-  info "  kox-maintenance.sh..."
-  if kox_fetch_repo_upgrade "kox-maintenance.sh" /tmp/kox-upgrade-maint \
-      && [ -s /tmp/kox-upgrade-maint ]; then
-    chmod +x /tmp/kox-upgrade-maint
-    mv /tmp/kox-upgrade-maint /opt/etc/kox-maintenance.sh
-    ok "Maintenance-скрипт обновлён (/opt/etc/kox-maintenance.sh)"
-  else
-    warn "Не удалось загрузить kox-maintenance.sh"
-  fi
-
-  # 99-kox-nat.sh — полная замена (QUIC-блок для YouTube)
-  NAT_FILE="/opt/etc/ndm/netfilter.d/99-kox-nat.sh"
-  if kox_install_nat_script; then
-    kox_apply_nat_rules 2>/dev/null || true
-    ok "NAT-скрипт обновлён (QUIC-блок UDP/443)"
-  elif [ -f "$NAT_FILE" ] && ! grep -q "pgrep xray" "$NAT_FILE" 2>/dev/null; then
-    sed -i '1a\
-\
-# Не применять если Xray не запущен — иначе весь трафик уйдёт в никуда\
-[ -f /tmp/kox-vpn-off ] && exit 0\
-pgrep xray >/dev/null 2>&1 || exit 0' "$NAT_FILE" 2>/dev/null && \
-      ok "NAT-скрипт обновлён (добавлена защита от blackhole)" || \
-      warn "Не удалось обновить NAT-скрипт"
-  else
-    warn "Не удалось обновить NAT-скрипт — выполните: kox fix-nat"
-  fi
-
-  # S24xray + cron: шаги из НОВОГО /opt/bin/kox (этот процесс ещё со старым кодом в RAM)
-  if [ "$FAIL" -eq 0 ] && [ -x /opt/bin/kox ]; then
-    sh /opt/bin/kox _upgrade-post 2>/dev/null || true
-  fi
-
-  [ "$FAIL" -eq 1 ] && return 1
-
-  sep
-  ok "Обновление завершено! Версия: ${W}v${REMOTE_VERSION}${N}"
-  info "Перезапускаю Telegram бота..."
-  # S90kox-bot restart гасит все процессы бота (и тот, что запустил upgrade) и
-  # поднимает один. Замок не трогаем: если watchdog успел поднять бота, start это увидит.
-  "$BOT_INIT" restart >/dev/null 2>&1 && ok "Бот перезапущен" || warn "Не удалось запустить бота"
-  info "Изменения в консоли вступят в силу в следующем SSH-сеансе"
-
-  # Suggest loading domain lists if none loaded
-  LOADED=$(cat "$KOX_LISTS_LOADED" 2>/dev/null | grep -v '^$' | wc -l | tr -d ' ')
-  if [ "${LOADED:-0}" -eq 0 ]; then
-    sep
-    warn "У вас не загружено ни одной категории доменов!"
-    info "KOX Shield работает только с доменами из вашего конфига."
-    info "Рекомендуем загрузить готовые списки:"
-    printf "\n"
-    info "  ${W}kox list-cats${N}           — посмотреть доступные категории"
-    info "  ${W}kox list-load telegram${N}  — загрузить категорию"
-    info "  ${W}kox list-load all${N}       — загрузить все категории сразу"
-    printf "\n"
-    printf "  Загрузить все категории сейчас? [y/N] "
-    read -r ANS </dev/tty 2>/dev/null || ANS=""
-    case "$ANS" in
-      y|Y|yes|YES|д|Д) kox_list_load all ;;
-      *) info "Загрузить позже: ${W}kox list-load all${N}" ;;
-    esac
-  fi
-  sep
+  ok "KOX v$REMOTE_VERSION установлен. Проверки пройдены."
 }
 
 # ── Server switching from CLI ─────────────────────────────────────────
@@ -2380,7 +2290,7 @@ kox_switch() {
 # currently broken one, and switches to it.
 # Returns 0 on success (exits with new server name in stdout if --quiet).
 kox_switch_auto() {
-  local QUIET="${1:-}"
+  local QUIET="${1:-}" target_mode="${2:-}"
   load_conf
   [ -z "${KOX_SUB_URL:-}" ] && [ ! -s /tmp/kox-cli-servers.txt ] && [ ! -s /tmp/kox-servers.txt ] && {
     fail "KOX_SUB_URL не задан и нет кэша серверов (выполните kox servers)"
@@ -2420,74 +2330,62 @@ kox_switch_auto() {
     PORT=$(uri_port "$VLINE"); [ -z "$PORT" ] && PORT=443
     PROTO=$(uri_proto "$VLINE")
 
+    if [ "$target_mode" = --preferred ]; then
+      [ -n "${KOX_PREFERRED_HOST:-}" ] && [ "$HOST" = "$KOX_PREFERRED_HOST" ] || continue
+      [ "$PORT" = "${KOX_PREFERRED_PORT:-443}" ] || continue
+    fi
     # Skip current server
     [ "$HOST" = "$CURRENT_HOST" ] && continue
 
-    # Quick pre-flight: TCP+TLS для vless, ping для hysteria/QUIC
-    [ "$QUIET" != "--quiet" ] && printf "  Проверяю %s:%s (%s) ... " "$HOST" "${PORT:-443}" "$PROTO"
-    local OK=0
-    if [ "$PROTO" = "vless" ]; then
-      curl -s -o /dev/null -k --connect-timeout 3 --max-time 5 \
-        "https://${HOST}:${PORT:-443}/" 2>/dev/null && OK=1
-    fi
-    [ "$OK" = "0" ] && ping -c 1 -W 2 "$HOST" >/dev/null 2>&1 && OK=1
-
-    if [ "$OK" = "0" ]; then
-      [ "$QUIET" != "--quiet" ] && printf "${R}недоступен${N}\n"
-      continue
-    fi
-    [ "$QUIET" != "--quiet" ] && printf "${G}доступен${N}\n"
-
+    # ICMP is optional. Verify the actual tunnel before accepting a candidate.
+    [ -n "$HOST" ] || continue
+    [ "$QUIET" = "--quiet" ] || info "Проверяю туннель $HOST"
     ENC_REMARK=$(printf '%s' "$VLINE" | sed 's/.*#//')
     REMARK=$(kox_decode_remark "$ENC_REMARK")
     [ -z "$REMARK" ] && REMARK="$HOST"
 
-    cp "$CONF" /tmp/kox-autoswitch-backup.json 2>/dev/null
-    cp "$KOXCONF" /tmp/kox-autoswitch-conf-backup 2>/dev/null
-    cp "$HYSTERIA_CONF" /tmp/kox-autoswitch-hy-backup.yaml 2>/dev/null
-
-    # Apply server (vless или hysteria2) — единая логика
-    kox_apply_server_uri "$VLINE"
-
-    # Restart xray
-    killall xray 2>/dev/null; sleep 2
-    kox_xray_start
-
-    # Wait for xray to come up
-    local XRAY_UP=0
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-      pgrep xray >/dev/null 2>&1 && netstat -ln 2>/dev/null | grep -q ':10808 ' && { XRAY_UP=1; break; }
-      sleep 1
-    done
-
-    # End-to-end tunnel test
-    local TUNNEL_OK=0 HTTP_CODE=000
-    if [ "$XRAY_UP" = "1" ]; then
-      for i in 1 2 3 4; do
-        HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-          -x socks5h://127.0.0.1:10809 --max-time 5 \
-          "https://api.telegram.org" 2>/dev/null)
-        case "$HTTP_CODE" in 000|"") sleep 1 ;; *) TUNNEL_OK=1; break ;; esac
+    local snapshot TUNNEL_OK=0
+    snapshot=$(mktemp -d /opt/tmp/kox-switch.XXXXXX) || return 1
+    if ! cp "$CONF" "$snapshot/config" || ! cp "$KOXCONF" "$snapshot/settings" ||
+       { [ -f "$HYSTERIA_CONF" ] && ! cp "$HYSTERIA_CONF" "$snapshot/hy"; }; then
+      rm -rf "$snapshot"
+      return 1
+    fi
+    if kox_apply_server_uri "$VLINE" && /opt/sbin/xray -test -config "$CONF" >/dev/null 2>&1; then
+      killall xray 2>/dev/null; sleep 2
+      kox_xray_start
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        if pgrep -x xray >/dev/null 2>&1 && netstat -ln 2>/dev/null | grep -q ':10808 '; then
+          if kox_vpn_probe; then TUNNEL_OK=1
+          elif [ "$?" = 2 ]; then
+            # Legacy VLESS installations lack a dedicated SOCKS inbound.
+            /opt/bin/curl -q --noproxy '' --proxy socks5h://127.0.0.1:10809 --cacert /opt/etc/ssl/cert.pem -fsI --max-time 6 https://api.telegram.org/ >/dev/null 2>&1 && TUNNEL_OK=1
+          fi
+          break
+        fi
+        sleep 1
       done
     fi
-
     if [ "$TUNNEL_OK" = "1" ]; then
+      rm -rf "$snapshot"
       SWITCHED=1
       [ "$QUIET" != "--quiet" ] && { sep; ok "${W}Переключено на: ${REMARK}${N}  (${HOST}:${PORT:-443})"; sep; }
       printf '%s' "$REMARK"  # stdout for watchdog to capture
       break
     else
       # Tunnel failed — restore and try next
-      cp /tmp/kox-autoswitch-backup.json "$CONF" 2>/dev/null
-      cp /tmp/kox-autoswitch-conf-backup "$KOXCONF" 2>/dev/null
-      cp /tmp/kox-autoswitch-hy-backup.yaml "$HYSTERIA_CONF" 2>/dev/null
+      cp "$snapshot/config" "$CONF" && cp "$snapshot/settings" "$KOXCONF" || return 1
+      if [ -f "$snapshot/hy" ]; then cp "$snapshot/hy" "$HYSTERIA_CONF" || return 1
+      else rm -f "$HYSTERIA_CONF"; fi
+      rm -rf "$snapshot"
       [ "$QUIET" != "--quiet" ] && warn "Туннель к $HOST не прошёл — пробую следующий"
     fi
   done < /tmp/kox-auto-servers.txt
   # Если ни один не подошёл — вернуть движок к текущему протоколу
-  if [ "$SWITCHED" = "0" ]; then
+  if [ "$SWITCHED" = "0" ] && [ -n "${snapshot:-}" ]; then
     load_conf
     if [ "${KOX_PROTO:-vless}" = "hysteria2" ]; then kox_hysteria_start; else kox_hysteria_stop; fi
+    "$XRAY_INIT" restart >/dev/null 2>&1 || warn "Не удалось перезапустить Xray после отката"
   fi
 
   [ "$SWITCHED" = "0" ] && { fail "Ни один резервный сервер не прошёл тест"; return 1; }
@@ -2499,10 +2397,17 @@ CMD="${1:-}"
 shift 2>/dev/null || true
 
 case "$CMD" in
+  help|--help|-h|doctor|status|stats|test|""|upgrade) ;;
+  *) kox_guard_begin || { warn "KOX занят, повторите позже"; exit 1; }
+     trap 'kox_guard_end' EXIT
+     trap 'exit 1' INT TERM ;;
+esac
+case "$CMD" in
   dns)
     if [ "${1:-}" = install ]; then kox_dns_update install; exit $?; fi
     [ -x /opt/etc/kox-dns.sh ] || { echo "Сначала kox dns install"; exit 1; }
-    exec /opt/etc/kox-dns.sh "$@" ;;
+    /opt/etc/kox-dns.sh "$@" ;;
+  doctor)        kox_doctor ;;
   status)        kox_status ;;
   on)            kox_on ;;
   off)           kox_off ;;
@@ -2579,7 +2484,8 @@ case "$CMD" in
   list-check)    kox_list_check ;;
   list-update)   kox_list_update ;;
   upgrade)       kox_upgrade "$@" ;;
-  _dns-upgrade) kox_dns_update auto ;;
+  recover)       /opt/sbin/kox-update recover ;;
+  _dns-upgrade) kox_bootstrap_updater && kox_dns_update auto ;;
   _upgrade-post) kox_upgrade_post ;;
   _apply-uri)    kox_apply_server_uri "$1"; kox_reload_config ;;
   servers)       kox_servers ;;

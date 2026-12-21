@@ -19,6 +19,7 @@ status() {
   echo "Режим $mode / $policy"
   if running && iptables -w -C OUTPUT -j KOX_DNS_GUARD 2>/dev/null && iptables -w -t nat -C PREROUTING -j KOX_DNS_LAN 2>/dev/null && [ "$(cat "$R/health" 2>/dev/null)" != "Сбой защищённого DNS" ] && iptables -w -t nat -C OUTPUT -j KOX_DNS_OUT 2>/dev/null; then
     echo "DoH IPv4 · $(cat "$R/resolver" 2>/dev/null || echo ожидание)"
+    if [ -f "$R/failed" ]; then echo "Проверка DNS не прошла, ожидается повтор"; fi
     [ ! -s "$R/full" ] || echo "Full · $(cat "$R/full")"
   elif [ "$mode" = off ]; then echo "Штатный DNS"
   else echo "Внимание — защита не подтверждена"; fi
@@ -62,8 +63,11 @@ stop_proxy() {
 case "$cmd" in
   restore|off|stop)
     [ "$cmd" = stop ] || echo off > "$D/mode"
-    clear_rules; stop_proxy; rm -f "$R/health" "$R/event"; echo "Штатный DNS восстановлен"; exit 0 ;;
-  strict|availability) echo "$cmd" > "$D/policy"; exit 0 ;;
+    clear_rules; stop_proxy; rm -f "$R/failed" "$R/last-ok" "$R/health" "$R/event"; echo "Штатный DNS восстановлен"; exit 0 ;;
+  strict|availability)
+    policy=$cmd; echo "$cmd" > "$D/policy" || exit 1
+    [ "$mode" != off ] || exit 0
+    cmd=tick ;;
   on) mode=auto ;;
   auto|direct|vpn|cloudflare|google|quad9) mode=$cmd ;;
   flush) [ "$mode" != off ] || exit 1
@@ -85,7 +89,8 @@ fi
 upstream=$(ndmc -c 'show dns-proxy' | awk '$1=="dns_server" && $4=="." && $3~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $3!~/^127\./ {print $3}' | sort -u)
 [ -n "$upstream" ] || { echo "Нет IPv4 DNS Keenetic"; exit 1; }
 wan=$(ip -4 route get "${upstream%%[[:space:]]*}" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}')
-args="v2/$mode/$proxy/$lan/$clients/$wan"
+if [ "$policy" = strict ]; then export KOX_DNS_REQUIRE_VPN=1; else export KOX_DNS_REQUIRE_VPN=0; fi
+args="v3/$policy/$mode/$proxy/$lan/$clients/$wan"
 if [ "$mode" = vpn ] && [ -z "$proxy" ] && [ "$cmd" = vpn ]; then
   echo "Нет доступного VPN для DNS"; exit 1
 fi
@@ -106,7 +111,7 @@ event() {
   fi
 }
 if [ "$cmd" != hook ]; then
-  if ! running || ! "$BIN" test 127.0.0.1:5053 youtube.com >"$R/test"; then
+  if ! running || ! "$BIN" health 127.0.0.1:5053; then
     if [ "$cmd" != tick ] && [ "$cmd" != start ]; then
       previous=$(cat "$D/mode" 2>/dev/null || echo off)
       clear_rules; stop_proxy
@@ -114,12 +119,19 @@ if [ "$cmd" != hook ]; then
       if [ "$previous" != off ]; then "$0" start >/dev/null 2>&1 || :; fi
       echo "Режим недоступен. Восстановлен предыдущий выбор"; exit 1
     fi
+    if [ "$cmd" = tick ] && running && [ ! -f "$R/failed" ]; then
+      date +%s > "$R/failed"
+      event "Повторная проверка DNS через минуту"
+      exit 1
+    fi
     event "Сбой защищённого DNS"
     if [ "$policy" != strict ]; then
       clear_rules
     fi
     echo "Ошибка DoH. Проверьте kox dns status"; exit 1
   fi
+  rm -f "$R/failed"
+  date +%s > "$R/last-ok"
 fi
 skip_udp() {
   iptables -w -t mangle -S KOX_UDP >/dev/null 2>&1 || return 0

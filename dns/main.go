@@ -303,23 +303,14 @@ func main() {
 	if len(os.Args) < 3 {
 		os.Exit(2)
 	}
-	if os.Args[1] == "test" {
-		failed := false
-		for _, name := range os.Args[3:] {
-			for _, udp := range []bool{true, false} {
-				b := query(name)
-				a, e := ask(os.Args[2], b, udp)
-				var m d.Message
-				var q d.Message
-				q.Unpack(b)
-				ok := e == nil && validate(b, a, q.Questions[0]) == nil && m.Unpack(a) == nil && m.RCode == 0 && len(m.Answers) > 0
-				fmt.Println(name, map[bool]string{true: "UDP", false: "TCP"}[udp], map[bool]string{true: "OK", false: "FAIL"}[ok])
-				if !ok {
-					failed = true
-				}
-			}
+	if os.Args[1] == "health" {
+		if !healthy(os.Args[2], probe) {
+			os.Exit(1)
 		}
-		if failed {
+		return
+	}
+	if os.Args[1] == "test" {
+		if !diagnostics(os.Args[2], os.Args[3:]) {
 			os.Exit(1)
 		}
 		return
@@ -349,8 +340,12 @@ func main() {
 			allowFull[ip] = true
 		}
 		f := routes("vpn", proxy)
-		if mode != "vpn" {
-			f = append(f, list...)
+		if mode != "vpn" && os.Getenv("KOX_DNS_REQUIRE_VPN") != "1" {
+			for _, server := range list {
+				if !strings.HasPrefix(server.name, "vpn-") {
+					f = append(f, server)
+				}
+			}
 		}
 		serve(lan+":5054", &resolver{list: f, downloads: list, full: true, state: state + "/full"}, allowFull)
 	}

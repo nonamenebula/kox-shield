@@ -9,8 +9,15 @@ PID_FILE=/tmp/kox-bot.lock
 LOG_FILE=/opt/var/log/kox-bot.log
 DESC="KOX Telegram Bot"
 
+is_bot() {
+  case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+  [ -r "/proc/$1/cmdline" ] || return 1
+  grep -q "$DAEMON" "/proc/$1/cmdline" 2>/dev/null || return 1
+  tr '\000' '\n' < "/proc/$1/cmdline" | sed -n '1,2p' | grep -Fxq "$DAEMON"
+}
+
 start() {
-  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+  if [ -f "$PID_FILE" ] && is_bot "$(cat "$PID_FILE")"; then
     echo "$DESC already running (PID $(cat "$PID_FILE"))"
     return 0
   fi
@@ -18,7 +25,7 @@ start() {
   echo "Starting $DESC..."
   $DAEMON >> "$LOG_FILE" 2>&1 &
   sleep 2
-  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+  if [ -f "$PID_FILE" ] && is_bot "$(cat "$PID_FILE")"; then
     echo "$DESC started (PID $(cat "$PID_FILE"))"
   else
     echo "$DESC FAILED to start! Check $LOG_FILE"
@@ -30,10 +37,10 @@ stop() {
   # Kill by PID file first
   if [ -f "$PID_FILE" ]; then
     PID=$(cat "$PID_FILE")
-    if kill -0 "$PID" 2>/dev/null; then
+    if is_bot "$PID"; then
       kill "$PID" 2>/dev/null
       sleep 1
-      kill -0 "$PID" 2>/dev/null && kill -9 "$PID" 2>/dev/null || true
+      is_bot "$PID" && kill -9 "$PID" 2>/dev/null || true
     fi
     rm -f "$PID_FILE"
   fi
@@ -43,16 +50,16 @@ stop() {
   # Match by walking /proc instead. Ищем путь демона, а не «kox-bot»:
   # иначе под шаблон попадает сам S90kox-bot и restart убивает себя до start.
   for p in /proc/[0-9]*/cmdline; do
-    if grep -q "$DAEMON" "$p" 2>/dev/null; then
-      pid=${p#/proc/}; pid=${pid%/cmdline}
+    pid=${p#/proc/}; pid=${pid%/cmdline}
+    if is_bot "$pid"; then
       [ "$pid" = "$$" ] && continue
       kill "$pid" 2>/dev/null
     fi
   done
   sleep 1
   for p in /proc/[0-9]*/cmdline; do
-    if grep -q "$DAEMON" "$p" 2>/dev/null; then
-      pid=${p#/proc/}; pid=${pid%/cmdline}
+    pid=${p#/proc/}; pid=${pid%/cmdline}
+    if is_bot "$pid"; then
       [ "$pid" = "$$" ] && continue
       kill -9 "$pid" 2>/dev/null
     fi
@@ -67,7 +74,7 @@ restart() {
 }
 
 status() {
-  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+  if [ -f "$PID_FILE" ] && is_bot "$(cat "$PID_FILE")"; then
     echo "$DESC is running (PID $(cat "$PID_FILE"))"
     echo "Last log:"
     tail -3 "$LOG_FILE" 2>/dev/null | sed 's/^/  /'

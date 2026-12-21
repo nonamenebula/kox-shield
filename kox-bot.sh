@@ -1,9 +1,10 @@
 #!/bin/sh
+umask 077
 # KOX Shield Telegram Bot Daemon v4
 # Bot API 10.1: rich-сообщения, один пульт на чат, обычный HTML как запасной режим
 # https://kox.nonamenebula.ru
 
-KOX_VERSION="2026.12.22.38"
+KOX_VERSION="2026.12.22.39"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="/opt/etc/kox-lib.sh"
@@ -96,10 +97,10 @@ if [ -f "$LOCK_FILE" ]; then
   rm -f "$LOCK_FILE"
 fi
 echo $$ > "$LOCK_FILE"
-trap "rm -f $LOCK_FILE $WAIT_FILE; exit 0" INT TERM EXIT
+trap "kox_guard_end; rm -f $LOCK_FILE $WAIT_FILE; exit 0" INT TERM EXIT
 
 # ── Config ────────────────────────────────────────────────────────────────────
-[ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+[ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
 BOT_TOKEN="${KOX_BOT_TOKEN:-}"; ADMIN_ID="${KOX_ADMIN_ID:-}"
 [ -z "$BOT_TOKEN" ] && exit 1
 API="https://api.telegram.org/bot${BOT_TOKEN}"
@@ -111,7 +112,7 @@ log "Bot v4 started. Admin=${ADMIN_ID:-NONE}"
 bot_current_server_host() {
   if [ -f "$KOXCONF" ]; then
     # shellcheck disable=SC1090
-    . "$KOXCONF" 2>/dev/null
+    kox_conf_load "$KOXCONF" 2>/dev/null
     [ -n "${KOX_SERVER:-}" ] && printf '%s' "$KOX_SERVER" && return 0
   fi
   grep -m1 '"address"' "$CONF" 2>/dev/null | sed 's/.*"address": *"\([^"]*\)".*/\1/'
@@ -150,7 +151,7 @@ bot_current_server_label() {
     printf '%s' "$REMARK"
     return
   done
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   if [ -n "${KOX_SUB_URL:-}" ]; then
     RAW=$(tg_curl -fsSL --max-time 12 "$KOX_SUB_URL" 2>/dev/null)
     DECODED=$(printf '%s' "$RAW" | base64 -d 2>/dev/null || true)
@@ -506,7 +507,7 @@ setup_commands() {
 
 h_home() {
   local CHAT="$1" LABEL VPN XRAY HY="" ACT
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   LABEL=$(bot_current_server_label)
   pgrep xray >/dev/null 2>&1 && XRAY="работает" || XRAY="остановлен"
   if [ "${KOX_PROTO:-vless}" = "hysteria2" ]; then
@@ -558,7 +559,8 @@ h_diag() {
 <tr><td>Соединений</td><td>${CONN}</td></tr>
 <tr><td>Журнал ошибок</td><td>$(_rich_esc "${ERRSIZE:-0}")</td></tr>
 <tr><td>Версия</td><td>v${KOX_VERSION}</td></tr>
-</table>" "$(row "$(btn log 'Журнал Xray')" "$(btn watchdog_log Watchdog)")
+</table>" "$(row "$(btn doctor 'Проверить VPN и DNS')")
+$(row "$(btn log 'Журнал Xray')" "$(btn watchdog_log Watchdog)")
 $(row "$(btn test_config 'Проверить конфиг')" "$(btn do_fix_nat 'Починить NAT')")
 $(row "$(btn clean_legacy 'Старые VPN')" "$(btn confirm_clearlog 'Очистить журналы' danger)")
 $(back_row more_menu)"
@@ -566,7 +568,7 @@ $(back_row more_menu)"
 
 h_servers_menu() {
   local CHAT="$1" SI PROTO PORT HY="" BODY KBD=""
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   SI=$(kox_show_server_info "$KOXCONF" "$CONF")
   PROTO=$(printf '%s\n' "$SI" | sed -n 's/^PROTO=//p')
   PORT=$(printf '%s\n' "$SI" | sed -n 's/^PORT=//p')
@@ -600,7 +602,7 @@ urldecode() {
 # Fetch subscription, show servers with names + ping
 h_switch_list() {
   local CHAT="$1" SUB_URL RAW DECODED SERVERS CURRENT_SRV N ROWS="" LABEL
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   SUB_URL="${KOX_SUB_URL:-}"
   if [ -z "$SUB_URL" ]; then
     note_set "Подписка не задана: отправьте /sub и ссылку"
@@ -778,7 +780,7 @@ h_do_switch() {
   if [ "$SEL_PROTO" = "hysteria2" ]; then
     # Hysteria: write client.yaml, start local socks, point kox-proxy at it.
     # Set KOX_PROTO BEFORE start — S25hysteria init gates on it.
-    kox_hysteria_write_conf "$VLESS_URL"
+    kox_hysteria_write_conf "$VLESS_URL" || { note_set "Ошибка записи Hysteria"; h_home "$CHAT"; return 1; }
     conf_set KOX_PROTO hysteria2
     bot_hysteria_start
     bot_proxy_set_socks || APPLY_OK=0
@@ -934,7 +936,7 @@ h_off() {
 h_restart() {
   local CHAT="$1"
   send_typing "$CHAT"
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   if [ "${KOX_PROTO:-vless}" = "hysteria2" ]; then
     bot_hysteria_start 2>/dev/null
   fi
@@ -1190,19 +1192,11 @@ h_help() {
 
 conf_get() { grep "^${1}=" "$KOXCONF" 2>/dev/null | sed 's/^[^=]*=//;s/^"//;s/"$//' ; }
 
-conf_set() {
-  KEY="$1"; VAL="$2"
-  touch "$KOXCONF"
-  if grep -q "^${KEY}=" "$KOXCONF" 2>/dev/null; then
-    sed -i "s|^${KEY}=.*|${KEY}=\"${VAL}\"|" "$KOXCONF"
-  else
-    printf '%s="%s"\n' "$KEY" "$VAL" >> "$KOXCONF"
-  fi
-}
+conf_set() { kox_conf_set "$1" "$2" "$KOXCONF"; }
 
 notify_allowed() {
   KEY_ON="$1"; KEY_SKIP="$2"
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   VAL=$(conf_get "$KEY_ON"); [ "${VAL:-yes}" = "no" ] && return 1
   SKIP=$(conf_get "$KEY_SKIP"); NOW=$(date +%s 2>/dev/null || echo 0)
   [ "${SKIP:-0}" -gt "$NOW" ] 2>/dev/null && return 1
@@ -1244,7 +1238,7 @@ check_kox_update() {
   fi
   rm -f "$_ver_tmp"
   [ -z "$REMOTE_VER" ] && return 0
-  printf '%s' "$REMOTE_VER" | grep -qE '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}' || return 0
+  printf '%s' "$REMOTE_VER" | grep -qE '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2,6}$' || return 0
 
   LOCAL_VER="$KOX_VERSION"
   CUR_INT=$(printf '%s' "$LOCAL_VER" | tr -d '.'); REM_INT=$(printf '%s' "$REMOTE_VER" | tr -d '.')
@@ -1267,12 +1261,13 @@ check_kox_update() {
   rm -f "$_cl_tmp"
 
   # Auto-upgrade if enabled
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   if [ "${KOX_AUTO_UPGRADE:-no}" = "yes" ]; then
     log "Auto-upgrading KOX to v${REMOTE_VER}..."
     rich_notice "$ADMIN_ID" "Обновляю KOX" \
       "<p>Ставлю <b>v${REMOTE_VER}</b> вместо v${KOX_VERSION}. Бот перезапустится через несколько секунд.</p>"
     sleep 2
+    kox_guard_end
     /opt/bin/kox upgrade --force >/dev/null 2>&1 &
     return 0
   fi
@@ -1348,7 +1343,7 @@ check_lists_update() {
   [ "$REM_INT" -le "${CUR_INT:-0}" ] 2>/dev/null && return 0
 
   # Load conf to check auto-update setting
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
 
   # Compute diff once (fetches remote files into /tmp/kox-newlist-*.txt)
   LOADED=$(cat "${KOX_LISTS_DIR}/kox-lists-loaded.conf" 2>/dev/null || echo "")
@@ -1456,7 +1451,7 @@ h_kox_do_upgrade() {
     REMOTE_VER=$(tr -d '[:space:]' < "$_ver_tmp")
   fi
   rm -f "$_ver_tmp"
-  if ! printf '%s' "$REMOTE_VER" | grep -qE '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}'; then
+  if ! printf '%s' "$REMOTE_VER" | grep -qE '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2,6}$'; then
     note_set "Нет связи с GitHub и зеркалом KOX"
     h_settings "$CHAT"
     return
@@ -1481,6 +1476,7 @@ h_kox_do_upgrade() {
   printf '%s' "$((UPDATE_ID+1))" > "$OFFSET_FILE"
 
   # Run upgrade and redirect to log
+  kox_guard_end
   /opt/bin/kox upgrade --force >> /opt/var/log/kox-bot.log 2>&1
   UPGRADE_RC=$?
   # Успешный kox upgrade убивает этот процесс и запускает новый бот.
@@ -1495,7 +1491,7 @@ h_kox_do_upgrade() {
 
 h_settings() {
   local CHAT="$1" U L NU NL
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   [ "${KOX_AUTO_UPGRADE:-no}" = "yes" ] && U="вкл" || U="выкл"
   [ "${KOX_AUTO_LIST_UPDATE:-no}" = "yes" ] && L="вкл" || L="выкл"
   [ "${KOX_UPGRADE_NOTIFY:-yes}" = "yes" ] && NU="вкл" || NU="выкл"
@@ -1526,7 +1522,7 @@ $(back_row more_menu)"
 # ── VPN Failover Settings ──────────────────────────────────────────────
 h_failover_settings() {
   local CHAT="$1" FMIN FLABEL RET CLR=""
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   FMIN="${KOX_FAILOVER_MINUTES:-10}"
   case "$FMIN" in
     0|999) FLABEL="выкл" ;;
@@ -1551,7 +1547,7 @@ $(back_row servers_menu)"
 
 h_failover_pick_list() {
   local CHAT="$1" MODE="$2" TMP CB_PREFIX TITLE DESC MARK_SEL SUB_URL RAW DECODED ROWS=""
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   case "$MODE" in
     backup)
       TMP="/tmp/kox-backup-servers.txt"
@@ -1646,7 +1642,7 @@ h_set_failover_server() {
   REMARK=$(urldecode "$ENC_REMARK")
   [ -z "$REMARK" ] && REMARK="$HOST"
 
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   if [ "$MODE" = "backup" ] && [ -n "${KOX_PREFERRED_HOST:-}" ] && [ "$HOST" = "$KOX_PREFERRED_HOST" ]; then
     note_set "Резервный не может совпадать с основным"
     h_failover_settings "$CHAT"
@@ -1678,7 +1674,7 @@ h_clear_backup() {
 
 h_failover_time_menu() {
   local CHAT="$1" CUR R="" ROWS="" n=0 m st
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   CUR="${KOX_FAILOVER_MINUTES:-10}"
   for m in 1 2 3 5 10 15 20 30 60; do
     st=""
@@ -1707,7 +1703,7 @@ h_set_failover_time() {
 
 h_toggle_auto_return() {
   local CHAT="$1"
-  [ -f "$KOXCONF" ] && . "$KOXCONF" 2>/dev/null
+  [ -f "$KOXCONF" ] && kox_conf_load "$KOXCONF" 2>/dev/null
   if [ "${KOX_AUTO_RETURN:-yes}" = "yes" ]; then
     conf_set KOX_AUTO_RETURN "no"
     cb_toast "Автовозврат выключен"
@@ -1819,7 +1815,15 @@ rm -f /tmp/kox-upgrading
 if [ -s "$UPGRADE_PANEL_FILE" ]; then
   _up_chat=$(cat "$UPGRADE_PANEL_FILE")
   rm -f "$UPGRADE_PANEL_FILE"
-  note_set "KOX обновлён до v${KOX_VERSION}"
+  _wait=0
+  while [ -e /opt/var/lib/kox-update/pending ] && [ "$_wait" -lt 20 ]; do
+    sleep 1; _wait=$((_wait + 1))
+  done
+  if [ -e /opt/var/lib/kox-update/pending ]; then
+    note_set "Обновление не подтверждено. Проверьте состояние KOX"
+  else
+    note_set "Активная версия KOX v${KOX_VERSION}"
+  fi
   h_home "$_up_chat"
 fi
 
@@ -1828,8 +1832,10 @@ OFFSET=0
 
 while true; do
   # Reload config each cycle
+  ADMIN_ID=""
   if [ -f "$KOXCONF" ]; then
-    . "$KOXCONF" 2>/dev/null
+    KOX_ADMIN_ID=""
+    kox_conf_load "$KOXCONF" 2>/dev/null
     ADMIN_ID="${KOX_ADMIN_ID:-}"
     [ -n "$KOX_BOT_TOKEN" ] && API="https://api.telegram.org/bot${KOX_BOT_TOKEN}"
   fi
@@ -1838,8 +1844,11 @@ while true; do
     "${API}/getUpdates?offset=${OFFSET}&timeout=30&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D")
 
   # Check for KOX Shield and list updates (throttled internally)
-  check_kox_update
-  check_lists_update
+  if kox_guard_begin; then
+    check_kox_update
+    check_lists_update
+    kox_guard_end
+  fi
 
   [ -z "$RESPONSE" ] && sleep 5 && continue
 
@@ -1853,6 +1862,7 @@ while true; do
 
   i=0
   while [ "$i" -lt "$COUNT" ]; do
+    if ! kox_guard_begin; then sleep 1; break; fi
     UPDATE=$(echo "$RESPONSE" | jq ".result[$i]" 2>/dev/null)
     UPDATE_ID=$(echo "$UPDATE" | jq -r '.update_id')
 
@@ -1870,10 +1880,14 @@ while true; do
       TEXT=$(echo "$UPDATE"       | jq -r '.message.text // ""')
       USER_MSG_ID=$(echo "$UPDATE"| jq -r '.message.message_id')
     else
-      i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
+      kox_guard_end; i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
     fi
 
-    log "From=$FROM_ID CB=$IS_CB mid=${MSG_ID:-—} '$(printf '%s' "$TEXT" | cut -c1-40)'"
+    CHAT_TYPE=$(printf '%s' "$UPDATE" | jq -r '.callback_query.message.chat.type // .message.chat.type // ""')
+    if ! kox_private_chat "$FROM_ID" "$CHAT_ID" "$CHAT_TYPE"; then
+      kox_guard_end; i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
+    fi
+    log "Private update CB=$IS_CB"
 
     # ── No admin: respond to everyone with their ID ────────────────────
     if [ -z "$ADMIN_ID" ]; then
@@ -1883,14 +1897,14 @@ while true; do
 <p>Выполните на роутере:</p>
 <pre>kox admin set ${FROM_ID}</pre>
 <p>После этого бот будет отвечать только вам.</p>"
-      i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
+      kox_guard_end; i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
     fi
 
     # ── Admin-only ────────────────────────────────────────────────────────
     if [ "$FROM_ID" != "$ADMIN_ID" ]; then
       log "Ignored non-admin $FROM_ID"
       [ "$IS_CB" = "1" ] && answer_cb "$CB_ID" ""
-      i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
+      kox_guard_end; i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
     fi
 
     if [ "$IS_CB" = "1" ]; then
@@ -1925,7 +1939,7 @@ while true; do
             add_ip) h_add_ip       "$CHAT_ID" "$TEXT" ;;
             del_ip) h_del_ip       "$CHAT_ID" "$TEXT" ;;
           esac
-          i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
+          kox_guard_end; i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"; continue
         fi
         rm -f "$WAIT_FILE"
       fi
@@ -2053,6 +2067,10 @@ $(row "$(btn dns_restore 'Штатный DNS')" "$(btn more Назад)")"
 
       # Ещё
       more_menu|tools_menu) h_more "$CHAT_ID" ;;
+      doctor|/doctor)
+        send_typing "$CHAT_ID"
+        OUT=$(kox_doctor 2>/dev/null)
+        update_page "$CHAT_ID" more "Проверка KOX" "$(pre_html "$OUT")" "$(back_row diag)" ;;
       diag|status_full|stats|/status|/stats) h_diag "$CHAT_ID" ;;
       log|/log)          h_log "$CHAT_ID" ;;
       watchdog_log)      h_watchdog_log "$CHAT_ID" ;;
@@ -2120,6 +2138,6 @@ $(row "$(btn dns_restore 'Штатный DNS')" "$(btn more Назад)")"
     esac
 
     [ "$IS_CB" = "1" ] && cb_toast ""
-    i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"
+    kox_guard_end; i=$((i+1)); OFFSET=$((UPDATE_ID+1)); printf '%s' "$OFFSET" > "$OFFSET_FILE"
   done
 done
