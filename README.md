@@ -11,7 +11,7 @@
 
 **KOX Shield — умное шифрование трафика для роутеров Keenetic (VLESS/Reality + Hysteria2)**
 
-[![Version](https://img.shields.io/badge/версия-2026.06.30.04-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/версия-2026.12.22.38-blue)](CHANGELOG.md)
 [![Telegram](https://img.shields.io/badge/Telegram-Канал-blue?logo=telegram)](https://t.me/PrivateProxyKox)
 [![Bot](https://img.shields.io/badge/Telegram-Бот-blue?logo=telegram)](https://t.me/kox_nonamenebula_bot)
 [![Site](https://img.shields.io/badge/🛡️-kox.nonamenebula.ru-blue)](https://kox.nonamenebula.ru/register)
@@ -20,6 +20,12 @@
 🌐 **Язык / Language:** **Русский** · [English](README.en.md)
 
 </div>
+
+## Новое в 2026.12.22.38 — защищённый DNS
+
+Если DNS ошибочно сообщает, что сайта нет, устройство не сможет подключиться даже при исправном VPN. Теперь `kox upgrade` автоматически ставит KOX DNS на совместимых Keenetic. Он шифрует запросы, переключает резолверы при сбое и сохраняет возможность вернуться к штатным настройкам. Проверка — `kox dns status`.
+
+[Что изменилось и кому подходит](CHANGELOG.md) · [Настройки и откат](dns/README.md)
 
 ---
 

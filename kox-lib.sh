@@ -4,7 +4,7 @@
 
 KOX_URI_GREP='^(vless|hysteria2|hy2)://'
 KOX_RELAY_HOST="${KOX_RELAY_HOST:-kox.nonamenebula.ru}"
-KOX_CDN_IP="${KOX_CDN_IP:-185.154.193.130}"
+KOX_CDN_IP="${KOX_CDN_IP:-85.193.85.99}"
 KOX_CDN="${KOX_CDN:-https://kox.nonamenebula.ru/static/kox-shield}"
 GITHUB_RAW="${GITHUB_RAW:-https://raw.githubusercontent.com/nonamenebula/kox-shield/main}"
 KOX_LISTS_CDN="${KOX_LISTS_CDN:-${KOX_CDN}/lists}"
@@ -54,14 +54,9 @@ kox_fetch_url_to_file() {
       *) return 1 ;;
     esac
     [ -n "$_curl" ] || return 1
-    _ipurl="https://${KOX_CDN_IP}${_path}"
     if [ -n "$_ca" ] && "$_curl" -fsSL -4 --max-time "$_max" --cacert "$_ca" \
         -H "Host: kox.nonamenebula.ru" --resolve "kox.nonamenebula.ru:443:${KOX_CDN_IP}" \
         "https://kox.nonamenebula.ru${_path}" -o "$_dest" 2>/dev/null && [ -s "$_dest" ]; then
-      return 0
-    fi
-    if "$_curl" -fsSL -4 --max-time "$_max" -k \
-        -H "Host: kox.nonamenebula.ru" "$_ipurl" -o "$_dest" 2>/dev/null && [ -s "$_dest" ]; then
       return 0
     fi
     return 1
@@ -200,7 +195,8 @@ kox_xray_ensure_udp_inbound() {
   return 2
 }
 
-# TCP-вход 10811: весь трафик выбранного LAN-адреса, без разбора по доменам.
+# TCP-вход 10811: весь трафик выбранного LAN-адреса в туннель.
+# Загрузки игр PS (домены ниже) с этого входа идут напрямую, с российского адреса.
 kox_xray_ensure_full_inbound() {
   _conf="${1:-/opt/etc/xray/config.json}"
   [ -f "$_conf" ] || return 1
@@ -208,6 +204,7 @@ kox_xray_ensure_full_inbound() {
   _need=0
   jq -e '.inbounds[] | select(.tag=="kox-full" and .port==10811)' "$_conf" >/dev/null 2>&1 || _need=1
   jq -e '.routing.rules[] | select(.inboundTag != null and (.inboundTag | index("kox-full")) and .outboundTag=="kox-proxy")' "$_conf" >/dev/null 2>&1 || _need=1
+  jq -e '.routing.rules[] | select(.inboundTag != null and (.inboundTag | index("kox-full")) and .outboundTag=="direct" and (.domain[]? | index("dl.playstation.net")))' "$_conf" >/dev/null 2>&1 || _need=1
   [ "$_need" = "0" ] && return 0
   _tmp="${_conf}.full.$$"
   jq '
@@ -228,10 +225,14 @@ kox_xray_ensure_full_inbound() {
             | map(select(.value.outboundTag=="direct" and .value.ip != null and (.value.inboundTag | not)))
             | .[-1].key
           ) as $i
+        | [
+            {"type":"field","inboundTag":["kox-full"],"domain":["domain:dl.playstation.net","domain:update.playstation.net","domain:psndl.net"],"outboundTag":"direct"},
+            {"type":"field","inboundTag":["kox-full"],"outboundTag":"kox-proxy"}
+          ] as $full
         | if $i != null then
-            $rules[:($i + 1)] + [{"type":"field","inboundTag":["kox-full"],"outboundTag":"kox-proxy"}] + $rules[($i + 1):]
+            $rules[:($i + 1)] + $full + $rules[($i + 1):]
           else
-            [{"type":"field","inboundTag":["kox-full"],"outboundTag":"kox-proxy"}] + $rules
+            $full + $rules
           end
       )
   ' "$_conf" > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 1; }
@@ -313,10 +314,27 @@ kox_failover_enabled() {
 }
 
 # Применить NAT + QUIC-блок (IPv4 и IPv6), с проверкой REDIRECT.
+# Dedicated loopback SOCKS for DoH in VLESS mode, never the selective 10809.
+kox_xray_ensure_dns_inbound() {
+  local conf tmp
+  conf=$1
+  [ -x /opt/sbin/kox-dnsd ] || return 0
+  jq -e '.inbounds[] | select(.tag=="kox-dns-vpn" or .port==10812)' "$conf" >/dev/null 2>&1 && return 0
+  tmp="$conf.dns.$$.json"
+  jq '(.inbounds += [{"tag":"kox-dns-vpn","listen":"127.0.0.1","port":10812,"protocol":"socks","settings":{"auth":"noauth","udp":false}}])
+    | .routing.rules |= ([{"type":"field","inboundTag":["kox-dns-vpn"],"outboundTag":"kox-proxy"}] + .)' "$conf" > "$tmp" &&
+    /opt/sbin/xray -test -config "$tmp" >/dev/null 2>&1 &&
+    mv "$tmp" "$conf" && return 2
+  rm -f "$tmp"
+  return 1
+}
+
 kox_apply_nat_rules() {
   _nat="/opt/etc/ndm/netfilter.d/99-kox-nat.sh"
   [ -f "$_nat" ] || return 1
   _xray_need=0
+  kox_xray_ensure_dns_inbound /opt/etc/xray/config.json
+  [ "$?" = "2" ] && _xray_need=1
   if type kox_xray_ensure_udp_inbound >/dev/null 2>&1; then
     kox_xray_ensure_udp_inbound /opt/etc/xray/config.json
     [ "$?" = "2" ] && _xray_need=1
@@ -779,11 +797,11 @@ kox_bypass_ips_collect() {
   kox_bypass_collect_add "${KOX_SERVER:-}" "$_seen"
   kox_bypass_collect_add "${KOX_BACKUP_HOST:-}" "$_seen"
   kox_bypass_collect_add "${KOX_PREFERRED_HOST:-}" "$_seen"
-  kox_bypass_collect_add "${KOX_CDN_IP:-185.154.193.130}" "$_seen"
+  kox_bypass_collect_add "${KOX_CDN_IP:-85.193.85.99}" "$_seen"
   case "${KOX_RELAY_HOST:-}" in
     *.*.*.*) kox_bypass_collect_add "${KOX_RELAY_HOST}" "$_seen" ;;
   esac
-  for _f in "$KOX_BYPASS_IPS_AUTO" "$KOX_BYPASS_IPS_FILE" "$KOX_BYPASS_IPS_SUB"; do
+  for _f in "$KOX_BYPASS_IPS_FILE" "$KOX_BYPASS_IPS_SUB"; do
     [ -f "$_f" ] || continue
     while IFS= read -r _line; do
       _line=$(printf '%s' "$_line" | sed 's/#.*//; s/^[ \t]*//; s/[ \t]*$//')

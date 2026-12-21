@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$1" in
+ start|stop) exec /opt/etc/kox-dns.sh "$1" ;;
+ restart) /opt/etc/kox-dns.sh stop; exec /opt/etc/kox-dns.sh start ;;
+esac

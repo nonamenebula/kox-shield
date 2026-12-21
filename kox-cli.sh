@@ -4,7 +4,7 @@
 PATH=/opt/sbin:/opt/bin:/sbin:/usr/sbin:/usr/bin:/bin
 export PATH
 
-KOX_VERSION="2026.12.21.37"
+KOX_VERSION="2026.12.22.38"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="$(dirname "$0")/kox-lib.sh"
@@ -420,6 +420,63 @@ HYINIT
   fi
 }
 
+# The previous CLI calls _upgrade-post from the new script.
+kox_dns_update() (
+  set -eu
+  umask 077
+  action=${1:-auto}
+  D=/opt/etc/kox-dns
+  prior=$(cat "$D/mode" 2>/dev/null || echo new)
+  skip() { echo "KOX DNS: $1. Режим DNS сохранён."; exit 0; }
+  if [ "$action" = auto ]; then
+    [ "$prior" != off ] || skip "отключён пользователем"
+    [ -x /opt/etc/kox-watchdog.sh ] && crontab -l | grep -q '^[*].*kox-watchdog.sh' || skip "нет watchdog"
+    [ -r /proc/net/nf_conntrack ] && [ -r /opt/etc/ssl/cert.pem ] || skip "нет conntrack или сертификатов"
+    [ "$(awk '/MemAvailable:/{print $2+0}' /proc/meminfo)" -ge 49152 ] || skip "мало свободной памяти"
+    [ "$(df -k /opt | awk 'END{print $(NF-2)}')" -ge 24576 ] || skip "мало места на /opt"
+    if [ "$prior" = new ]; then
+      [ ! -e /tmp/kox-vpn-off ] || skip "туннель выключен"
+      ip -4 addr show br0 | grep -q 'inet ' || skip "нет IPv4 на br0"
+      ndmc -c "show dns-proxy" | grep -q '^dns_server = [0-9]' || skip "нет системного IPv4 DNS"
+      settings=$(ndmc -c "show running-config" | grep -Ei 'name-server|dns-over|https upstream|tls upstream|dns-override|filter engine|dns-server|dns-proxy|adguard|safedns' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      printf '%s\n' "$settings" | grep -qx 'service dns-proxy' || skip "нестандартная конфигурация"
+      if printf '%s\n' "$settings" | grep -Ev '^(service dns-proxy|dns-proxy|filter engine opkg)$' | grep -q .; then skip "обнаружены настройки DNS или фильтрации"; fi
+      if iptables -w -t nat -S | grep -E -- '--dport 53 ' | grep -v KOX_DNS | grep -q .; then skip "уже есть правила DNS"; fi
+      if netstat -ln | grep -Eq ':(5053|5054) '; then skip "порт занят"; fi
+      if ip -6 route show default 2>/dev/null | grep -q '^default'; then skip "активен IPv6"; fi
+    fi
+  fi
+  tmp=$(mktemp -d /opt/tmp/kox-dns-upgrade.XXXXXX)
+  trap 'rm -rf "$tmp"' EXIT
+  for url in "https://kox.nonamenebula.ru/static/kox-shield/install-dns.sh" "https://github.com/nonamenebula/kox-shield/releases/download/v$KOX_VERSION/install-dns.sh"; do
+    if /opt/bin/curl --proto '=https' --proto-redir '=https' --cacert /opt/etc/ssl/cert.pem -fsSL --max-time 25 "$url" -o "$tmp/install" &&
+       [ "$(sha256sum "$tmp/install" | cut -d' ' -f1)" = "e541fad3569df1d897ffe5606efd17239b249e89a1259f42189451e4516f2e15" ]; then
+      oldsha=$(sha256sum /opt/sbin/kox-dnsd 2>/dev/null | cut -d' ' -f1)
+      sh "$tmp/install" || exit 1
+      if [ -n "$oldsha" ] && [ "$prior" != off ] && [ "$prior" != new ] &&
+         [ "$oldsha" != "$(sha256sum /opt/sbin/kox-dnsd | cut -d' ' -f1)" ]; then
+        rm -f /tmp/kox-dns/args
+        /opt/etc/kox-dns.sh tick || exit 1
+      fi
+      if [ "$action" = install ]; then echo "KOX DNS установлен"; exit 0; fi
+      if [ "$prior" = new ]; then
+        if [ ! -e /tmp/kox-vpn-off ] && ! jq -e '.inbounds[]|select(.tag=="kox-dns-vpn")' "$CONF" >/dev/null; then
+          (set +eu; kox_apply_nat_rules) >/dev/null 2>&1 || skip "не удалось обновить вход Xray"
+        fi
+        if ! /opt/etc/kox-dns.sh auto || ! /opt/sbin/kox-dnsd test 127.0.0.1:53 youtube.com whatsapp.com >/dev/null; then
+          /opt/etc/kox-dns.sh restore
+          skip "проверка после запуска не пройдена"
+        fi
+      else
+        /opt/etc/kox-dns.sh tick || exit 1
+      fi
+      /opt/etc/kox-dns.sh status
+      exit 0
+    fi
+  done
+  exit 1
+)
+
 kox_upgrade_post() {
   kox_patch_s24xray 2>/dev/null
   if grep -q 'ulimit.*65535' "$XRAY_INIT" 2>/dev/null; then
@@ -453,6 +510,7 @@ kox_upgrade_post() {
       warn "Новый Xray не принял конфиг — работающий процесс не трогал"
     fi
   fi
+  kox_dns_update auto || warn "Модуль DNS не обновлён. Проверьте kox dns status"
 }
 
 # OSC 8 clickable hyperlink (works in iTerm2, VSCode, Kitty, etc.)
@@ -478,6 +536,7 @@ kox_banner() {
 }
 
 kox_help() {
+  echo "  kox dns install|auto|status|test|direct|vpn|restore — защищённый DNS"
   printf " ${W}Команды KOX Shield:${N}\n\n"
   printf "  ${G}kox status${N}           — статус Xray и туннеля\n"
   printf "  ${G}kox on${N}               — включить VPN (iptables)\n"
@@ -2440,6 +2499,10 @@ CMD="${1:-}"
 shift 2>/dev/null || true
 
 case "$CMD" in
+  dns)
+    if [ "${1:-}" = install ]; then kox_dns_update install; exit $?; fi
+    [ -x /opt/etc/kox-dns.sh ] || { echo "Сначала kox dns install"; exit 1; }
+    exec /opt/etc/kox-dns.sh "$@" ;;
   status)        kox_status ;;
   on)            kox_on ;;
   off)           kox_off ;;
@@ -2516,6 +2579,7 @@ case "$CMD" in
   list-check)    kox_list_check ;;
   list-update)   kox_list_update ;;
   upgrade)       kox_upgrade "$@" ;;
+  _dns-upgrade) kox_dns_update auto ;;
   _upgrade-post) kox_upgrade_post ;;
   _apply-uri)    kox_apply_server_uri "$1"; kox_reload_config ;;
   servers)       kox_servers ;;

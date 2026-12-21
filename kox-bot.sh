@@ -3,7 +3,7 @@
 # Bot API 10.1: rich-сообщения, один пульт на чат, обычный HTML как запасной режим
 # https://kox.nonamenebula.ru
 
-KOX_VERSION="2026.12.21.37"
+KOX_VERSION="2026.12.22.38"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="/opt/etc/kox-lib.sh"
@@ -488,6 +488,7 @@ ${4:-}"
 setup_commands() {
   local CMDS
   CMDS=$(jq -cn '[
+    {"command":"dns", "description":"Защита DNS"},
     {"command":"menu",     "description":"Пульт"},
     {"command":"servers",  "description":"Серверы"},
     {"command":"status",   "description":"Диагностика"},
@@ -531,6 +532,7 @@ ${HY}
 h_more() {
   update_page "$1" more "Ещё" "<p>KOX Shield v${KOX_VERSION}</p>" \
     "$(row "$(btn diag Диагностика)" "$(btn backup_menu Бэкапы)")
+$(row "$(btn dns 'Защита DNS')")
 $(row "$(btn settings Настройки)" "$(btn help Помощь)")"
 }
 
@@ -1939,6 +1941,18 @@ while true; do
 
     case "$CMD" in
       # Обзор
+      /dns|dns|dns_test|dns_auto|dns_direct|dns_vpn|dns_restore|dns_cloudflare|dns_google|dns_quad9)
+        if [ -x /opt/etc/kox-dns.sh ]; then
+          case "$CMD" in dns|/dns) action=status ;; *) action=${CMD#dns_} ;; esac
+          OUT=$(/opt/etc/kox-dns.sh "$action" 2>&1 | head -c 1000)
+          update_page "$CHAT_ID" more "Защита DNS" "$(pre_html "$OUT")" \
+            "$(row "$(btn dns_test Проверить)" "$(btn dns_auto Авто)")
+$(row "$(btn dns_direct DoH)" "$(btn dns_vpn VPN)")
+$(row "$(btn dns_cloudflare Cloudflare)" "$(btn dns_google Google)" "$(btn dns_quad9 Quad9)")
+$(row "$(btn dns_restore 'Штатный DNS')" "$(btn more Назад)")"
+        else
+          update_page "$CHAT_ID" more "Защита DNS" "<p>Установите модуль командой kox dns install</p>" "$(back_row more)"
+        fi ;;
       /start|/menu|menu|status) h_home "$CHAT_ID" ;;
       do_on|/on)         h_on      "$CHAT_ID" ;;
       confirm_off)

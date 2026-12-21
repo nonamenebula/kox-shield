@@ -31,6 +31,10 @@ HYSTERIA_INIT="/opt/etc/init.d/S25hysteria"
 HYSTERIA_SOCKS_PORT="11888"
 PROXY_TAG="kox-proxy"
 
+# DNS must survive a manual VPN stop.
+if [ -x /opt/etc/kox-dns.sh ]; then
+  /opt/etc/kox-dns.sh tick >/dev/null 2>&1 || :
+fi
 # Если юзер вручную выключил VPN — не трогать
 [ -f "$VPN_OFF_MARKER" ] && exit 0
 
@@ -241,6 +245,10 @@ tg_notify() {
     -d "parse_mode=HTML" 2>/dev/null
 }
 
+if [ -s /tmp/kox-dns/event ]; then
+  tg_notify "KOX Shield · $(cat /tmp/kox-dns/event)"
+  rm -f /tmp/kox-dns/event
+fi
 # ── 1. Проверяем что xray работает ───────────────────────────────────
 if ! pgrep xray >/dev/null 2>&1; then
   touch "$XRAY_WAS_DOWN"

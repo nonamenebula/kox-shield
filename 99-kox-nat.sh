@@ -303,6 +303,9 @@ _kox_bypass_lan_prerouting() {
   $IPTS -t nat -A PREROUTING -i br0 -p tcp -j XRAY_REDIRECT 2>/dev/null || true
 }
 _kox_bypass_lan_prerouting
+if [ "$IPTS" = iptables ] && [ -x /opt/etc/kox-dns.sh ]; then
+  /opt/etc/kox-dns.sh hook >/dev/null 2>&1 || :
+fi
 
 # Проверка: без REDIRECT и без перехода из PREROUTING Wi‑Fi идёт мимо VPN
 $IPTS -t nat -L XRAY_REDIRECT -n 2>/dev/null | grep -q 'redir ports 10808' || exit 1

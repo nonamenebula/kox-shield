@@ -11,7 +11,7 @@
 
 **KOX Shield — smart traffic encryption for Keenetic routers (VLESS/Reality + Hysteria2)**
 
-[![Version](https://img.shields.io/badge/version-2026.06.30.04-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2026.12.22.38-blue)](CHANGELOG.md)
 [![Telegram](https://img.shields.io/badge/Telegram-Channel-blue?logo=telegram)](https://t.me/PrivateProxyKox)
 [![Bot](https://img.shields.io/badge/Telegram-Bot-blue?logo=telegram)](https://t.me/kox_nonamenebula_bot)
 [![Site](https://img.shields.io/badge/🛡️-kox.nonamenebula.ru-blue)](https://kox.nonamenebula.ru/register)
@@ -20,6 +20,10 @@
 🌐 **Language / Язык:** [Русский](README.md) · **English**
 
 </div>
+
+## New in 2026.12.22.38 — encrypted DNS
+
+A false DNS error can prevent a connection even when the VPN works. Run `kox upgrade` to install KOX DNS automatically on compatible Keenetic routers. Check with `kox dns status` or revert with `kox dns restore`. Applies to IPv4 on the primary LAN. Default fallback allows ordinary DNS if encrypted resolvers fail.
 
 ---
 
