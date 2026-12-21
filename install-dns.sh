@@ -22,11 +22,11 @@ get() {
  esac
 }
 case "$arch" in
-  amd64) expected=a2d59324565277d5ce045d78f66ec7958e9376f9b1e17086c73425fab1d6f802 ;;
-  arm) expected=79e104a74ee227340640db7f37db925448243c014b08444261395d68811aa0b9 ;;
-  arm64) expected=095f14345ab0bab14097049339153e71e030fea20863adc91e4cf529cd39b69d ;;
-  mips) expected=35f28bc18ee37071dd358bc897a576742a34e7d38009f437dd61122f6c09d9b3 ;;
-  mipsle) expected=44935a364040152f0a8852deef67368e3fef2c5eb713e376cbb8d28ce0072df7 ;;
+  amd64) expected=0721f5a5f234f936a3a39fe35c3b4f3c5ae72d7f9aea140925a8dbf4890dfdd3 ;;
+  arm) expected=e2a80a4edcdc9dcc62b39a2a9aa8a282b7db6cecd4610b33cd828e869f0b0084 ;;
+  arm64) expected=a16aa4dbad8bbebcafc45035e04e9ebc4dfcfb2976cd3ed69c47375d092bd0e8 ;;
+  mips) expected=50588e13b801962fd01d1bc8d8504de1c794cd82a5bf1e6de0faf0e3a9a7d871 ;;
+  mipsle) expected=fe0742ef782a9f61cb5cc5964c4fbc05c88a519c4b758de2df6eab4812a11593 ;;
 esac
 get "dns/dist/kox-dnsd-$arch" "$expected"
 get kox-dns.sh 2b2f7711d649825d6e0dd838220b232d39559e1f7385dd04faa4009eaf39cbe4

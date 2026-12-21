@@ -22,7 +22,7 @@ cli=Path('kox-cli.sh').read_text()
 for arch in archs:
     binary=release/('kox-update-'+arch)
     env=dict(os.environ,GOOS='linux',GOARCH=arch,CGO_ENABLED='0',GOMIPS='softfloat',GOARM='7')
-    subprocess.run(['go','build','-trimpath','-ldflags','-s -w -X main.publicHex='+pub,
+    subprocess.run(['go','build','-buildvcs=false','-trimpath','-ldflags','-s -w -X main.publicHex='+pub,
         '-o',str(binary.resolve()),'.'],cwd="update",env=env,check=True)
     cli=replace(cli,'(  '+arch+r'\) pinned=)[0-9a-f]{64}',sha(binary))
     installer=replace(installer,'(  '+arch+r'\) expected=)[0-9a-f]{64}',sha('dns/dist/kox-dnsd-'+arch))

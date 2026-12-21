@@ -11,7 +11,7 @@
 
 **KOX Shield for Keenetic · Selective VPN routing, encrypted DNS and a personal Telegram bot**
 
-[![Version](https://img.shields.io/badge/version-2026.12.22.38-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2026.12.22.39-blue)](CHANGELOG.md)
 [![Telegram](https://img.shields.io/badge/Telegram-Channel-blue?logo=telegram)](https://t.me/PrivateProxyKox)
 [![Bot](https://img.shields.io/badge/Telegram-Bot-blue?logo=telegram)](https://t.me/kox_nonamenebula_bot)
 [![Site](https://img.shields.io/badge/🛡️-kox.nonamenebula.ru-blue)](https://kox.nonamenebula.ru/register)
@@ -19,6 +19,10 @@
 🌐 **Language / Язык:** [Русский](README.md) · **English**
 
 </div>
+
+## New in 2026.12.22.39
+
+Run `kox upgrade`, then `kox doctor`, or open diagnostics in a private chat with your bot. KOX checks VPN connectivity, DNS and IPv4 rules. Failover can try servers that do not respond to ping. For subsequent upgrades KOX checks the package against two sources and saves files for rollback. [Release notes](https://github.com/nonamenebula/kox-shield/releases/tag/v2026.12.22.39)
 
 ## New in 2026.12.22.38 — encrypted DNS
 

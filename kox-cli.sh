@@ -452,7 +452,7 @@ kox_dns_update() (
   trap 'rm -rf "$tmp"' EXIT
   for url in "https://kox.nonamenebula.ru/static/kox-shield/install-dns.sh" "https://github.com/nonamenebula/kox-shield/releases/download/v$KOX_VERSION/install-dns.sh"; do
     if /opt/bin/curl --proto '=https' --proto-redir '=https' --cacert /opt/etc/ssl/cert.pem -fsSL --max-time 25 "$url" -o "$tmp/install" &&
-       [ "$(sha256sum "$tmp/install" | cut -d' ' -f1)" = "fa44824566fb8c1f33a02752e760e158ee02119ca6a7de8ea5635b83c18b38b8" ]; then
+       [ "$(sha256sum "$tmp/install" | cut -d' ' -f1)" = "a6cbaaf8d3e5a9c0ff4e045a407b47dfd091c6c191662223ccc16cfd714212f6" ]; then
       oldsha=$(sha256sum /opt/sbin/kox-dnsd 2>/dev/null | cut -d' ' -f1)
       sh "$tmp/install" || exit 1
       if [ -n "$oldsha" ] && [ "$prior" != off ] && [ "$prior" != new ] &&
@@ -1961,11 +1961,11 @@ kox_bootstrap_updater() (
     armv7*) arch=arm ;; x64*) arch=amd64 ;; *) exit 1 ;;
   esac
   case "$arch" in
-  amd64) pinned=9cb60a00cb3cb0f914fa1218b7c8cb9ab2676f3c670ebb3f66fdef13a0ac63d6 ;;
-  arm) pinned=a705f3a9ee4af4d52bba905c6fcafe0913120fcb4a9d4b0f86efc6e969b51887 ;;
-  arm64) pinned=8db05e69fd02739ef9245208a3cfd5c911a861661635ca3ef6977a7d146546c3 ;;
-  mips) pinned=59e9fa98be5d004ca5b74656967e482c98184de1512d93b7a17b378bdffd60ce ;;
-  mipsle) pinned=d631e39a7794b3ef03b933c51ade8a87551540d8611a7759c74e84b0bc38a66e ;;
+  amd64) pinned=bd705f6f86255b7f98e4d32395f343dba222d91eb6e9fc32519d7531fe92d2c8 ;;
+  arm) pinned=e4c4fe86b17c37ebd021949b8bd02de0f9c3610a4c0ec1add750242a9a884293 ;;
+  arm64) pinned=5df35528743e9835c55cd1a26f17b87d062e06990c30b6b7809d6e40dde703fc ;;
+  mips) pinned=4566d67e02d7f191d6972b1f66e228acdab651dc39b04f1e7eec0d531d03f8b7 ;;
+  mipsle) pinned=d2242245f2dac72cad0b0d775f78cdd267bdaf38e64654fc41ac7ddedc5d2a72 ;;
   esac
   recovery_sha=fb688f4230505c8afdd6ea0f64670c2d18c4aa55e8413c72484b15b2700c04a6
   base="https://kox.nonamenebula.ru/static/kox-shield/releases/$KOX_VERSION"
