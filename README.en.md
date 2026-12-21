@@ -9,13 +9,12 @@
   ╚═╝  ╚═╝   ╚═════╝  ╚═╝  ╚═╝
 ```
 
-**KOX Shield — smart traffic encryption for Keenetic routers (VLESS/Reality + Hysteria2)**
+**KOX Shield for Keenetic · Selective VPN routing, encrypted DNS and a personal Telegram bot**
 
 [![Version](https://img.shields.io/badge/version-2026.12.22.38-blue)](CHANGELOG.md)
 [![Telegram](https://img.shields.io/badge/Telegram-Channel-blue?logo=telegram)](https://t.me/PrivateProxyKox)
 [![Bot](https://img.shields.io/badge/Telegram-Bot-blue?logo=telegram)](https://t.me/kox_nonamenebula_bot)
 [![Site](https://img.shields.io/badge/🛡️-kox.nonamenebula.ru-blue)](https://kox.nonamenebula.ru/register)
-[![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
 🌐 **Language / Язык:** [Русский](README.md) · **English**
 
@@ -29,7 +28,9 @@ A false DNS error can prevent a connection even when the VPN works. Run `kox upg
 
 ## 🚀 What is KOX Shield?
 
-**KOX Shield** is a fully automated VPN tunnel setup for Keenetic routers with two protocols: **VLESS/Reality** and **Hysteria2**. Traffic to selected sites goes through the VPN; everything else goes directly through your ISP. No manual configuration needed.
+**KOX Shield** runs on your Keenetic router with Entware. Choose which domains and devices use the VPN. Manage your installation locally with `kox` or connect your own Telegram bot. The portal provides subscription data and update files. You control routing on your router.
+
+Run `kox servers` to see the servers in your subscription. The client supports Hysteria2 and VLESS/Reality. Available locations and protocols depend on the subscription. Use `kox status` to check the tunnel and `kox dns status` to check DNS.
 
 > ✅ **Migrating from Kvass?** The installer automatically detects and cleanly removes Kvass, Shadowsocks, and sing-box before setting up KOX Shield — just answer "yes" when prompted.
 
@@ -38,12 +39,12 @@ A false DNS error can prevent a connection even when the VPN works. Run `kox upg
 | Feature | Description |
 |---------|-------------|
 | 🔀 **Smart encryption** | Only selected sites through VPN, everything else direct |
-| ⚡ **VLESS + Reality** | Modern protocol — invisible to ISP and DPI |
+| ⚡ **VLESS + Reality** | VLESS with REALITY via Xray |
 | 🚀 **Hysteria2 (QUIC)** | Fast UDP protocol with Salamander obfuscation — stable where TCP is throttled |
 | 🔁 **Both protocols in one subscription** | A subscription can mix VLESS and Hysteria2; the router switches between them correctly |
 | 🌐 **Server switching** | Switch VPN servers from the bot with ping and auto-rollback |
 | 🛡️ **Failover on outage** | Watchdog checks Xray and Hysteria2; on failure — switch-auto, iptables removed |
-| 📱 **Telegram Bot** | Full router management from Telegram |
+| 📱 **Telegram Bot** | Manage KOX with your personal bot |
 | 💻 **KOX Console** | Router CLI — `kox status`, `kox add`, `kox list`... |
 | 🔄 **Auto-update** | Daily subscription parameter refresh |
 | 🏠 **Whole network** | Works on all devices once the router is set up |
@@ -369,7 +370,6 @@ kox add my-blocked-site.com
 | | KOX Shield | Kvass |
 |--|---------|-------|
 | Protocol | VLESS/Reality + Hysteria2 | Shadowsocks |
-| DPI protection | ✅ Invisible to ISP | ⚠️ Partial |
 | Failover on VPN outage | ✅ Watchdog + switch-auto | ❌ |
 | Server switching from bot | ✅ With ping and auto-rollback | — |
 | Update notifications | ✅ | — |
