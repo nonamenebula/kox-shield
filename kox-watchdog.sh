@@ -223,10 +223,50 @@ tg_notify() {
     -d "parse_mode=HTML" 2>/dev/null
 }
 
-if [ -s /tmp/kox-dns/event ]; then
-  tg_notify "KOX Shield · $(cat /tmp/kox-dns/event)"
-  rm -f /tmp/kox-dns/event
-fi
+# Notify on a protection outage, not on the last DoH provider answering.
+wd_dns_notify() {
+  local dir mode health stamp last count
+  dir=$1
+  mode=$2
+  if [ "$mode" = off ]; then
+    rm -f "$dir/alert-open" "$dir/recovery" "$dir/event"
+    return 0
+  fi
+  health=$(cat "$dir/health" 2>/dev/null) || return 0
+  if [ -s "$dir/event" ]; then
+    # Keep a small, local history in RAM without recording DNS queries.
+    if [ -f "$dir/changes" ] && [ "$(wc -l < "$dir/changes" 2>/dev/null || echo 0)" -ge 60 ]; then
+      tail -n 39 "$dir/changes" > "$dir/changes.new" && mv "$dir/changes.new" "$dir/changes"
+    fi
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$health" >> "$dir/changes"
+    rm -f "$dir/event"
+  fi
+  case "$health" in
+    "Сбой защищённого DNS")
+      rm -f "$dir/recovery"
+      if [ ! -f "$dir/alert-open" ]; then
+        tg_notify "KOX Shield · Сбой защищённого DNS. Проверьте kox dns status." || return 0
+        : > "$dir/alert-open"
+      fi ;;
+    "DNS работает через "*)
+      [ -f "$dir/alert-open" ] || return 0
+      [ ! -e "$dir/failed" ] || { rm -f "$dir/recovery"; return 0; }
+      stamp=$(cat "$dir/last-ok" 2>/dev/null) || return 0
+      case "$stamp" in ''|*[!0-9]*) return 0 ;; esac
+      last=0; count=0
+      if [ -s "$dir/recovery" ]; then read -r last count < "$dir/recovery" || return 0; fi
+      [ "$stamp" != "$last" ] || return 0
+      if [ "$count" -ge 2 ]; then
+        tg_notify "KOX Shield · Защищённый DNS восстановлен. Три проверки подряд прошли успешно." || return 0
+        rm -f "$dir/alert-open" "$dir/recovery"
+      else
+        printf '%s %s\n' "$stamp" "$((count+1))" > "$dir/recovery"
+      fi ;;
+    *) rm -f "$dir/recovery" ;;
+  esac
+  return 0
+}
+wd_dns_notify /tmp/kox-dns "$(cat /opt/etc/kox-dns/mode 2>/dev/null || echo off)"
 # ── 1. Проверяем что xray работает ───────────────────────────────────
 if ! pgrep xray >/dev/null 2>&1; then
   touch "$XRAY_WAS_DOWN"
