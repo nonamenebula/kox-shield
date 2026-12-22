@@ -11,7 +11,7 @@
 
 **KOX Shield for Keenetic · Selective VPN routing, encrypted DNS and a personal Telegram bot**
 
-[![Version](https://img.shields.io/badge/version-2026.12.22.39-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2026.12.22.40-blue)](CHANGELOG.md)
 [![Telegram](https://img.shields.io/badge/Telegram-Channel-blue?logo=telegram)](https://t.me/PrivateProxyKox)
 [![Bot](https://img.shields.io/badge/Telegram-Bot-blue?logo=telegram)](https://t.me/kox_nonamenebula_bot)
 [![Site](https://img.shields.io/badge/🛡️-kox.nonamenebula.ru-blue)](https://kox.nonamenebula.ru/register)
@@ -19,6 +19,14 @@
 🌐 **Language / Язык:** [Русский](README.md) · **English**
 
 </div>
+
+## 2026.12.22.40 — fewer DNS alerts
+
+The Telegram bot stays quiet when KOX switches between working DNS resolvers or retries a single failed check. It sends one alert for a confirmed outage and reports recovery after three consecutive successful checks.
+
+Automatic DNS selection and VPN settings stay unchanged. Run `tail /tmp/kox-dns/changes` on the router to see recent status changes. The log appears after the first change, stays in memory and contains no queried domain names.
+
+Run `kox upgrade`, then `kox doctor`. No additional configuration is needed.
 
 ## New in 2026.12.22.39
 

@@ -17,6 +17,7 @@ jobs:
           for f in *.sh S*; do sh -n "$f"; done
           sh tests/config.sh
           sh tests/switch.sh
+          sh tests/dns-alerts.sh
           for dir in dns update; do
             (cd "$dir" && go test -race ./... && GOOS=linux GOARCH=mipsle GOMIPS=softfloat go vet ./...)
           done

@@ -18,7 +18,7 @@ umask 077
 
 set -e
 
-INSTALLER_VERSION="2026.12.22.39"
+INSTALLER_VERSION="2026.12.22.40"
 
 KOX_CDN="${KOX_CDN:-https://kox.nonamenebula.ru/static/kox-shield}"
 GITHUB_RAW="https://raw.githubusercontent.com/nonamenebula/kox-shield/main"

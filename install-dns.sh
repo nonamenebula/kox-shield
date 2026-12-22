@@ -12,7 +12,7 @@ base=${1:-https://kox.nonamenebula.ru/static/kox-shield}
 get() {
  case "$base" in
   https://*)
-    for url in "$base/$1" "https://github.com/nonamenebula/kox-shield/releases/download/v2026.12.22.39/${1##*/}"; do
+    for url in "$base/$1" "https://github.com/nonamenebula/kox-shield/releases/download/v2026.12.22.40/${1##*/}"; do
       if curl --proto '=https' --proto-redir '=https' --cacert /opt/etc/ssl/cert.pem -fsSL --max-time 100 "$url" -o "$stage/${1##*/}" &&
           [ "$(sha256sum "$stage/${1##*/}" | cut -d' ' -f1)" = "$2" ]; then return 0; fi
     done
@@ -39,4 +39,4 @@ chmod 755 kox-dns.sh S23kox-dns "kox-dnsd-$arch"
 mv "kox-dnsd-$arch" /opt/sbin/kox-dnsd
 mv kox-dns.sh /opt/etc/
 mv S23kox-dns /opt/etc/init.d/
-echo "KOX DNS · 2026.12.22.39"
+echo "KOX DNS · 2026.12.22.40"

@@ -5,7 +5,7 @@ umask 077
 PATH=/opt/sbin:/opt/bin:/sbin:/usr/sbin:/usr/bin:/bin
 export PATH
 
-KOX_VERSION="2026.12.22.39"
+KOX_VERSION="2026.12.22.40"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="$(dirname "$0")/kox-lib.sh"
@@ -452,7 +452,7 @@ kox_dns_update() (
   trap 'rm -rf "$tmp"' EXIT
   for url in "https://kox.nonamenebula.ru/static/kox-shield/install-dns.sh" "https://github.com/nonamenebula/kox-shield/releases/download/v$KOX_VERSION/install-dns.sh"; do
     if /opt/bin/curl --proto '=https' --proto-redir '=https' --cacert /opt/etc/ssl/cert.pem -fsSL --max-time 25 "$url" -o "$tmp/install" &&
-       [ "$(sha256sum "$tmp/install" | cut -d' ' -f1)" = "a6cbaaf8d3e5a9c0ff4e045a407b47dfd091c6c191662223ccc16cfd714212f6" ]; then
+       [ "$(sha256sum "$tmp/install" | cut -d' ' -f1)" = "9471df5ad5c70cc32fb128fa8c41b55d7d1ae7a70b3ec92cffa1f2652d3e85d2" ]; then
       oldsha=$(sha256sum /opt/sbin/kox-dnsd 2>/dev/null | cut -d' ' -f1)
       sh "$tmp/install" || exit 1
       if [ -n "$oldsha" ] && [ "$prior" != off ] && [ "$prior" != new ] &&
