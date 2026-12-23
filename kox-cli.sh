@@ -5,7 +5,7 @@ umask 077
 PATH=/opt/sbin:/opt/bin:/sbin:/usr/sbin:/usr/bin:/bin
 export PATH
 
-KOX_VERSION="2026.12.22.40"
+KOX_VERSION="2026.12.23.41"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="$(dirname "$0")/kox-lib.sh"
@@ -452,7 +452,7 @@ kox_dns_update() (
   trap 'rm -rf "$tmp"' EXIT
   for url in "https://kox.nonamenebula.ru/static/kox-shield/install-dns.sh" "https://github.com/nonamenebula/kox-shield/releases/download/v$KOX_VERSION/install-dns.sh"; do
     if /opt/bin/curl --proto '=https' --proto-redir '=https' --cacert /opt/etc/ssl/cert.pem -fsSL --max-time 25 "$url" -o "$tmp/install" &&
-       [ "$(sha256sum "$tmp/install" | cut -d' ' -f1)" = "9471df5ad5c70cc32fb128fa8c41b55d7d1ae7a70b3ec92cffa1f2652d3e85d2" ]; then
+       [ "$(sha256sum "$tmp/install" | cut -d' ' -f1)" = "1eb79913f117a635c0d4c1ace3037052b04b0f926d553f692c8b3f9624f0b8db" ]; then
       oldsha=$(sha256sum /opt/sbin/kox-dnsd 2>/dev/null | cut -d' ' -f1)
       sh "$tmp/install" || exit 1
       if [ -n "$oldsha" ] && [ "$prior" != off ] && [ "$prior" != new ] &&
@@ -538,6 +538,7 @@ kox_banner() {
 }
 
 kox_help() {
+  echo "  kox dns web <IP>|off|status — NNM и RuTracker через VPN для одного ПК"
   echo "  kox dns install|auto|status|test|direct|vpn|restore — защищённый DNS"
   printf " ${W}Команды KOX Shield:${N}\n\n"
   echo "  kox doctor           — диагностика VPN, DNS и бота"
@@ -2429,7 +2430,7 @@ case "$CMD" in
       add)
         kox_full_tunnel_add "$FIP" && ok "Весь трафик в туннель: ${W}${FIP}${N}" || fail "IP: kox full add 192.168.1.x" ;;
       del)
-        kox_full_tunnel_del "$FIP" && ok "Полный туннель снят: ${W}${FIP}${N}" || fail "Ошибка" ;;
+        kox_full_tunnel_del "$FIP" && ok "Полный туннель снят: ${W}${FIP}${N}" || { fail "Ошибка"; exit 1; } ;;
       list|"")
         if [ -s "$KOX_FULL_TUNNEL_FILE" ]; then cat "$KOX_FULL_TUNNEL_FILE"; else info "Список пуст"; fi ;;
       *) fail "Использование: kox full add|del|list [IP]" ;;

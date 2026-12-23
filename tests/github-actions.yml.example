@@ -18,6 +18,7 @@ jobs:
           sh tests/config.sh
           sh tests/switch.sh
           sh tests/dns-alerts.sh
+          sh tests/web.sh
           for dir in dns update; do
             (cd "$dir" && go test -race ./... && GOOS=linux GOARCH=mipsle GOMIPS=softfloat go vet ./...)
           done

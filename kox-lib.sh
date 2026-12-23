@@ -1025,6 +1025,15 @@ kox_full_tunnel_apply() {
 }
 
 # Весь трафик одного LAN-адреса в туннель, без списка доменов.
+# grep -v returns 1 for an empty result. An empty list is a valid update.
+kox_list_remove_exact() (
+  umask 077
+  [ -f "$1" ] || return 1
+  tmp=$(mktemp "$1.XXXXXX") || return 1
+  trap 'rm -f "$tmp"' EXIT
+  awk -v value="$2" '$0 != value' "$1" > "$tmp" && mv -f "$tmp" "$1"
+)
+
 kox_full_tunnel_add() {
   _ip="$1"
   [ -z "$_ip" ] && return 1
@@ -1033,8 +1042,7 @@ kox_full_tunnel_add() {
   mkdir -p "$(dirname "$KOX_FULL_TUNNEL_FILE")"
   touch "$KOX_FULL_TUNNEL_FILE"
   if [ -f "$KOX_BYPASS_LAN_FILE" ] && grep -qxF "$_ip" "$KOX_BYPASS_LAN_FILE" 2>/dev/null; then
-    grep -vxF "$_ip" "$KOX_BYPASS_LAN_FILE" > /tmp/kox-bypass-lan.$$ && \
-      mv /tmp/kox-bypass-lan.$$ "$KOX_BYPASS_LAN_FILE"
+    kox_list_remove_exact "$KOX_BYPASS_LAN_FILE" "$_ip" || return 1
   fi
   grep -qxF "$_ip" "$KOX_FULL_TUNNEL_FILE" 2>/dev/null || printf '%s\n' "$_ip" >> "$KOX_FULL_TUNNEL_FILE"
   kox_bypass_flush_lan_conntrack "$_ip"
@@ -1045,8 +1053,7 @@ kox_full_tunnel_del() {
   _ip="$1"
   [ -z "$_ip" ] && return 1
   [ -f "$KOX_FULL_TUNNEL_FILE" ] || return 0
-  grep -vxF "$_ip" "$KOX_FULL_TUNNEL_FILE" > /tmp/kox-full.$$ && \
-    mv /tmp/kox-full.$$ "$KOX_FULL_TUNNEL_FILE"
+  kox_list_remove_exact "$KOX_FULL_TUNNEL_FILE" "$_ip" || return 1
   kox_bypass_flush_lan_conntrack "$_ip"
   kox_full_tunnel_apply
 }
@@ -1055,8 +1062,7 @@ kox_bypass_lan_del() {
   _ip="$1"
   [ -z "$_ip" ] && return 1
   [ -f "$KOX_BYPASS_LAN_FILE" ] || return 0
-  grep -vxF "$_ip" "$KOX_BYPASS_LAN_FILE" > /tmp/kox-bypass-lan.$$ 2>/dev/null && \
-    mv /tmp/kox-bypass-lan.$$ "$KOX_BYPASS_LAN_FILE"
+  kox_list_remove_exact "$KOX_BYPASS_LAN_FILE" "$_ip" || return 1
   kox_bypass_refresh no-reload
   return 0
 }
@@ -1066,8 +1072,7 @@ kox_bypass_ip_del() {
   [ -z "$_ip" ] && return 1
   _plain="${_ip%%/*}"
   [ -f "$KOX_BYPASS_IPS_FILE" ] || return 0
-  grep -vxF "$_plain" "$KOX_BYPASS_IPS_FILE" > /tmp/kox-bypass-del.$$ 2>/dev/null && \
-    mv /tmp/kox-bypass-del.$$ "$KOX_BYPASS_IPS_FILE"
+  kox_list_remove_exact "$KOX_BYPASS_IPS_FILE" "$_plain" || return 1
   kox_bypass_refresh
   return 0
 }

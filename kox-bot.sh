@@ -4,7 +4,7 @@ umask 077
 # Bot API 10.1: rich-сообщения, один пульт на чат, обычный HTML как запасной режим
 # https://kox.nonamenebula.ru
 
-KOX_VERSION="2026.12.22.40"
+KOX_VERSION="2026.12.23.41"
 
 KOX_LIB="/opt/etc/kox-lib.sh"
 [ -f "$KOX_LIB" ] || KOX_LIB="/opt/etc/kox-lib.sh"

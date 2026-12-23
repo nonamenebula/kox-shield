@@ -26,6 +26,24 @@ status() {
 }
 case "$cmd" in
   status) status; exit ;;
+  web)
+    case "${2:-status}" in
+      status)
+        [ -s "$D/web" ] || { echo "Web off"; exit 0; }
+        echo "Web IPv4: $(cat "$D/web")"
+        if running && iptables -w -t nat -C XRAY_REDIRECT -j KOX_WEB 2>/dev/null; then
+          echo "ПК и число адресов: $(cat "$R/web" 2>/dev/null || echo ожидание)"
+          iptables -w -t nat -nvL KOX_WEB
+        else echo "Правила не активны"; fi
+        exit ;;
+      off) ;;
+      *) [ "$mode" != off ] && running || { echo "Сначала включите KOX DNS"; exit 1; }
+         printf '%s\n' "$2" | awk -F'[.]' 'NR!=1 || NF!=4 || $1!~/^192$/ || $2!~/^168$/ || $3!~/^(0|[1-9][0-9]?[0-9]?)$/ || $3>255 || $4!~/^[1-9][0-9]?[0-9]?$/ || $4>254 {exit 1}' || exit 1
+         ip -4 route get "$2" | awk -v pc="$2" '$1==pc && $2=="dev" && $3=="br0" {ok=1} END{exit !ok}'  || { echo "Нужен адрес ПК из br0"; exit 1; }
+         [ ! -f /tmp/kox-vpn-off ] && netstat -lnt | grep -q ':10811 ' || { echo "Нет входа VPN 10811"; exit 1; }
+         if grep -qxF "$2" /opt/etc/xray/bypass-lan.txt /opt/etc/xray/full-tunnel.txt 2>/dev/null; then echo "ПК уже в обходе или полном туннеле"; exit 1; fi ;;
+    esac ;;
+
   test) running || { echo "DNS выключен"; exit 1; }
     exec "$BIN" test 127.0.0.1:5053 youtube.com whatsapp.com telegram.org github.com wikipedia.org kox.nonamenebula.ru ;;
   tick|start|hook) [ "$mode" != off ] || exit 0 ;;
@@ -56,12 +74,34 @@ clear_rules() {
   iptables -w -t mangle -F KOX_DNS_SKIP 2>/dev/null
   iptables -w -t mangle -X KOX_DNS_SKIP 2>/dev/null || :
 }
+web_clear() {
+  while nat -D XRAY_REDIRECT -j KOX_WEB 2>/dev/null; do :; done
+  nat -F KOX_WEB 2>/dev/null || :
+  rm -f "$R/web"
+}
+web_attach() {
+  nat -C XRAY_REDIRECT -j KOX_WEB 2>/dev/null && return 0
+  # Preserve LAN, private, bypass and full-tunnel rules ahead of this jump.
+  pos=$(nat -nL XRAY_REDIRECT --line-numbers | awk '/dpt:443/ && /10808/ {print $1;exit}')
+  [ -n "$pos" ] && nat -I XRAY_REDIRECT "$pos" -j KOX_WEB
+}
 stop_proxy() {
   if running; then kill "$p"; sleep 1; fi
+  web_clear
   rm -f "$R/pid" "$R/resolver" "$R/full" "$R/args"
 }
 case "$cmd" in
+  web)
+    if [ "$2" = off ]; then
+      rm -f "$D/web" || exit 1
+      web_clear
+      [ "$mode" != off ] || exit 0
+    else
+      if [ -s "$D/web" ] && [ "$(cat "$D/web")" != "$2" ]; then echo "Сначала kox dns web off"; exit 1; fi
+      printf '%s\n' "$2" > "$D/web.new" && mv "$D/web.new" "$D/web" || exit 1
+    fi ;;
   restore|off|stop)
+    [ "$cmd" = stop ] || rm -f "$D/web"
     [ "$cmd" = stop ] || echo off > "$D/mode"
     clear_rules; stop_proxy; rm -f "$R/failed" "$R/last-ok" "$R/health" "$R/event"; echo "Штатный DNS восстановлен"; exit 0 ;;
   strict|availability)
@@ -90,7 +130,17 @@ upstream=$(ndmc -c 'show dns-proxy' | awk '$1=="dns_server" && $4=="." && $3~/^[
 [ -n "$upstream" ] || { echo "Нет IPv4 DNS Keenetic"; exit 1; }
 wan=$(ip -4 route get "${upstream%%[[:space:]]*}" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}')
 if [ "$policy" = strict ]; then export KOX_DNS_REQUIRE_VPN=1; else export KOX_DNS_REQUIRE_VPN=0; fi
-args="v3/$policy/$mode/$proxy/$lan/$clients/$wan"
+KOX_WEB_PC=
+if [ -s "$D/web" ] && [ ! -f /tmp/kox-vpn-off ] && netstat -lnt | grep -q ':10811 '; then
+  if ! nat -nL KOX_WEB >/dev/null 2>&1; then
+    nat -N KOX_WEB 2>/dev/null && rm -f "$R/args"
+  fi
+  if nat -nL KOX_WEB >/dev/null 2>&1; then
+    KOX_WEB_PC=$(cat "$D/web")
+  fi
+fi
+export KOX_WEB_PC
+args="v4/$KOX_WEB_PC/$policy/$mode/$proxy/$lan/$clients/$wan"
 if [ "$mode" = vpn ] && [ -z "$proxy" ] && [ "$cmd" = vpn ]; then
   echo "Нет доступного VPN для DNS"; exit 1
 fi
@@ -180,5 +230,10 @@ fi
 [ "$(cat "$D/mode" 2>/dev/null)" = "$mode" ] || echo "$mode" > "$D/mode"
 if [ "$cmd" != hook ]; then
   event "DNS работает через $(cat "$R/resolver")"
+fi
+if [ -n "$KOX_WEB_PC" ]; then
+  web_attach || { echo "Web: нет правила HTTPS в XRAY_REDIRECT"; exit 1; }
+elif [ "$cmd" = web ] && [ "$2" != off ]; then
+  echo "Web: правила недоступны"; exit 1
 fi
 [ "$cmd" = tick ] || [ "$cmd" = hook ] || status

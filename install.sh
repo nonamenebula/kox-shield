@@ -18,7 +18,7 @@ umask 077
 
 set -e
 
-INSTALLER_VERSION="2026.12.22.40"
+INSTALLER_VERSION="2026.12.23.41"
 
 KOX_CDN="${KOX_CDN:-https://kox.nonamenebula.ru/static/kox-shield}"
 GITHUB_RAW="https://raw.githubusercontent.com/nonamenebula/kox-shield/main"
@@ -701,6 +701,7 @@ generate_config() {
           "domain:viber.com",         "domain:signal.org",
           "domain:wikipedia.org",     "domain:wikimedia.org",
           "domain:proton.me",         "domain:protonmail.com",
+          "domain:nnmclub.to", "domain:nnmstatic.win", "domain:static.rutracker.cc",
           "domain:rutracker.org",     "domain:rutor.info",
           "domain:telegram.org",      "domain:t.me",               "domain:tdesktop.com",
           "domain:core.telegram.org", "domain:api.telegram.org",   "domain:cdn.telegram.org",

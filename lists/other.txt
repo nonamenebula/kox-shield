@@ -23,6 +23,8 @@ snapchat.com
 snap.com
 sc-cdn.net
 rutracker.org
+static.rutracker.cc
 rutor.info
 nnmclub.to
+nnmstatic.win
 2ip.ru

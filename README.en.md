@@ -11,7 +11,7 @@
 
 **KOX Shield for Keenetic · Selective VPN routing, encrypted DNS and a personal Telegram bot**
 
-[![Version](https://img.shields.io/badge/version-2026.12.22.40-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2026.12.23.41-blue)](CHANGELOG.md)
 [![Telegram](https://img.shields.io/badge/Telegram-Channel-blue?logo=telegram)](https://t.me/PrivateProxyKox)
 [![Bot](https://img.shields.io/badge/Telegram-Bot-blue?logo=telegram)](https://t.me/kox_nonamenebula_bot)
 [![Site](https://img.shields.io/badge/🛡️-kox.nonamenebula.ru-blue)](https://kox.nonamenebula.ru/register)
@@ -19,6 +19,22 @@
 🌐 **Language / Язык:** [Русский](README.md) · **English**
 
 </div>
+
+## 2026.12.23.41 — NNM and RuTracker on one device
+
+When a browser hides the hostname, a router can send a connection directly and the page may stall or lose its styling. An optional mode uses current IPv4 addresses from protected DNS replies for four domains. It is off by default.
+
+Use a reserved IPv4 address on br0 and an active KOX DNS service. Replace the sample address with your PC's address. New TCP connections to port 443 on those IPs use the VPN. Other sites sharing those IPs may also use the VPN on this device. The setting persists across reboots.
+
+```sh
+kox dns status
+kox dns web 192.168.1.50
+kox dns web status
+```
+
+Wait for a positive address count and restart the browser. Run `kox dns web off` to disable. The mode covers nnmclub.to, nnmstatic.win, rutracker.org and static.rutracker.cc. It does not cover IPv6, QUIC or addresses absent from KOX DNS replies.
+
+Removing the last full-tunnel or bypass entry now works. New installs and the Other list include the stylesheet domains. Upgrades preserve existing custom lists.
 
 ## 2026.12.22.40 — fewer DNS alerts
 

@@ -124,6 +124,7 @@ func known(name string) bool {
 }
 
 type resolver struct {
+	web       *webRoutes
 	list      []*upstream
 	downloads []*upstream
 	full      bool
@@ -185,6 +186,7 @@ func (r *resolver) answer(b []byte, udp bool) []byte {
 			continue
 		}
 		u.failures.Store(0)
+		r.web.observe(q, a, time.Now())
 		if r.state != "" && r.last.Swap(u) != u {
 			os.WriteFile(r.state, []byte(u.name+"\n"), 0600)
 		}
@@ -333,7 +335,16 @@ func main() {
 	if net.ParseIP(lan) != nil {
 		allow[lan] = true
 	}
-	serve("127.0.0.1:5053", &resolver{list: list, state: state + "/resolver"}, allow)
+	primary := &resolver{list: list, state: state + "/resolver"}
+	if pc := os.Getenv("KOX_WEB_PC"); pc != "" && strings.HasPrefix(pc, "192.168.") && net.ParseIP(pc) != nil && net.ParseIP(pc).String() == pc {
+		w := &webRoutes{pc: pc, until: make(map[string]map[string]time.Time), changed: make(chan struct{}, 1), synced: make(chan chan struct{})}
+		primary.web = w
+		go w.maintain(state)
+		for _, host := range webNames {
+			go w.prime(primary, host)
+		}
+	}
+	serve("127.0.0.1:5053", primary, allow)
 	if clients != "" && net.ParseIP(lan) != nil {
 		allowFull := map[string]bool{"127.0.0.1": true, lan: true}
 		for _, ip := range strings.Split(clients, ",") {

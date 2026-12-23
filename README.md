@@ -11,7 +11,7 @@
 
 **KOX Shield для Keenetic · Выборочная маршрутизация через VPN, защищённый DNS и личный Telegram-бот**
 
-[![Version](https://img.shields.io/badge/версия-2026.12.22.40-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/версия-2026.12.23.41-blue)](CHANGELOG.md)
 [![Telegram](https://img.shields.io/badge/Telegram-Канал-blue?logo=telegram)](https://t.me/PrivateProxyKox)
 [![Bot](https://img.shields.io/badge/Telegram-Бот-blue?logo=telegram)](https://t.me/kox_nonamenebula_bot)
 [![Site](https://img.shields.io/badge/🛡️-kox.nonamenebula.ru-blue)](https://kox.nonamenebula.ru/register)
@@ -19,6 +19,22 @@
 🌐 **Язык / Language:** **Русский** · [English](README.en.md)
 
 </div>
+
+## 2026.12.23.41 — NNM и RuTracker на одном устройстве
+
+Если страница открывается без оформления или зависает при перезапуске браузера, проверьте маршрут. Иногда роутер видит только IP и отправляет соединение напрямую. Новый режим использует адреса из защищённых DNS-ответов для четырёх доменов. Он выключен по умолчанию.
+
+Для проверки нужны работающий KOX DNS и ПК с закреплённым IPv4 в основной сети br0. Замените адрес в примере на адрес этого ПК. Режим затрагивает новые TCP-соединения на порт 443. Другие сайты на тех же IP тоже могут попасть в VPN с этого ПК. Настройка сохраняется после перезагрузки.
+
+```sh
+kox dns status
+kox dns web 192.168.1.50
+kox dns web status
+```
+
+Дождитесь ненулевого числа адресов и перезапустите браузер. Отключение — `kox dns web off`. [Ограничения и проверка](dns/README.md).
+
+Исправили удаление последней записи в полном туннеле и исключениях. В список «Другое» и в новые установки добавили домены оформления. При обновлении существующие пользовательские списки не перезаписываются.
 
 ## 2026.12.22.40 — меньше уведомлений о DNS
 
